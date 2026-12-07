@@ -3,14 +3,16 @@ import {
   Position, SEAT_NAMES, TEAM_NAMES, PIECE_NAMES, HAND_TYPES, rot, team,
   mFrom, mTo, mPromo, mDrop, isDrop, sqFile, KING,
 } from './engine.js';
-import { HostSession, GuestSession, HttpSession } from './net.js?v=4';
-import { AutoPlayer, buildRequest, callHttpAI } from './player-ai.js';
+import { HostSession, GuestSession, HttpSession, savedHostRoom, clearSavedHostRoom } from './net.js?v=5';
+import { AutoPlayer, buildRequest, callHttpAI } from './player-ai.js?v=5';
 
 const $ = (id) => document.getElementById(id);
+const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
 const ANG = [0, 90, 180, 270];
 const KAN = ['', '一', '二', '三', '四', '五', '六', '七', '八', '九'];
 const ROLE = (s) => (s < 2 ? '人間' : 'アルゴリズム');
 const SLOT = ['bottom', 'left', 'top', 'right'];
+const BASE_TITLE = document.title;
 
 let session = null;
 let snap = null;
@@ -20,12 +22,14 @@ let sel = null;
 let legal = [];
 let aiInfo = {};
 let roomCode = null;
+let pendingPly = -1;   // 指し手を送信済みで、ホストの反映待ちの手数
 
 // ---------- 自分のAI設定（北・東の席に座ったときに使う） ----------
-const aiCfg = Object.assign({ type: 'builtin', thinkMs: 3000, url: 'http://localhost:8787/move' }, JSON.parse(localStorage.getItem('aiCfg') || '{}'));
+const aiCfg = Object.assign({ type: 'builtin', thinkMs: 3000, url: 'http://localhost:8787/move' }, readJSON('aiCfg'));
 const saveAiCfg = () => localStorage.setItem('aiCfg', JSON.stringify(aiCfg));
 const ENGINE_LABEL = { builtin: '内蔵ソルバー', http: '自作AI', manual: '手動' };
 let myAuto = null;
+function readJSON(k) { try { return JSON.parse(localStorage.getItem(k) || '{}') || {}; } catch { return {}; } }
 function myEngines() {
   const m = new Map();
   if (aiCfg.type === 'manual') return m;
@@ -34,7 +38,7 @@ function myEngines() {
 }
 function driveMyAI() {
   if (!session || !snap) return;
-  if (!myAuto) myAuto = new AutoPlayer((msg) => session.send(msg), (info) => { aiInfo[info.seat] = info; renderAiInfo(); });
+  if (!myAuto) myAuto = new AutoPlayer((msg) => session?.send(msg), (info) => { aiInfo[info.seat] = info; renderAiInfo(); });
   myAuto.update(snap, myEngines());
 }
 
@@ -48,50 +52,81 @@ const playerName = () => {
 };
 
 const handlers = {
-  onState(s, off) { snap = s; offset = off; onSnapshot(); },
+  onState(s, off) { if (!session) return; snap = s; offset = off; onSnapshot(); },
   onStatus(text, kind, code) {
-    const el = $('status');
-    el.textContent = text; el.className = 'status ' + (kind || '');
+    const st = $('status');
+    st.textContent = text; st.className = 'status ' + (kind || '');
     if (code) setRoomCode(code);
   },
-  onError(t) { toast(t); },
+  onError(t) { pendingPly = -1; toast(t); if (snap) onSnapshot(); },
   onAiInfo(i) { aiInfo[i.seat] = i; renderAiInfo(); },
 };
 
 $('btnHost').onclick = () => enterRoom(new HostSession(handlers, { online: true, name: playerName() }));
 $('btnLocal').onclick = () => enterRoom(new HostSession(handlers, { online: false, name: playerName() }));
-$('btnJoin').onclick = () => {
-  const code = $('codeInput').value.trim().toUpperCase();
-  if (!/^[A-Z0-9]{5}$/.test(code)) { toast('5文字のルームコードを入力してください'); return; }
+$('joinForm').addEventListener('submit', (e) => {
+  e.preventDefault();
+  const code = parseCode($('codeInput').value);
+  if (!code) { toast('5文字のルームコード（または招待リンク）を入力してください'); $('codeInput').focus(); return; }
+  $('codeInput').value = code;
   enterRoom(new GuestSession(handlers, { code, name: playerName() }));
-};
-$('codeInput').addEventListener('keydown', (e) => { if (e.key === 'Enter') $('btnJoin').click(); });
+});
 $('btnLan').onclick = () => enterRoom(new HttpSession(handlers, { base: '', name: playerName() }));
+
+/** コード or 招待リンクからルームコードを取り出す */
+function parseCode(text) {
+  text = String(text || '').trim();
+  const m = text.match(/[?&]room=([A-Za-z0-9]{5})/);
+  const c = (m ? m[1] : text).toUpperCase().replace(/[^A-Z0-9]/g, '');
+  return /^[A-Z0-9]{5}$/.test(c) ? c : null;
+}
 
 // GitHub Pages 以外（LAN サーバ）から配信されているか確認
 if (!location.hostname.endsWith('github.io') && location.protocol.startsWith('http')) {
   fetch('api/state', { cache: 'no-store' }).then((r) => r.ok && r.json()).then((j) => { if (j && j.seats) $('lanCard').hidden = false; }).catch(() => {});
 }
 
+// ---------- 起動時：招待リンク / 前回の対局の再開 ----------
+function boot() {
 const params = new URLSearchParams(location.search);
-if (params.get('room')) {
-  $('codeInput').value = params.get('room').toUpperCase();
-  setTimeout(() => $('btnJoin').click(), 50);
+const saved = savedHostRoom();
+const urlCode = params.get('room') ? parseCode(params.get('room')) : null;
+if (urlCode && saved?.online && saved.code === urlCode) {
+  // 自分が作ったルームを再読込した → ホストとして再開
+  resumeHost(saved);
+} else if (urlCode) {
+  $('codeInput').value = urlCode;
+  setTimeout(() => $('joinForm').requestSubmit(), 50);
+} else if (saved && saved.match && Date.now() - (saved.savedAt || 0) < 6 * 3600e3) {
+  const playing = saved.match.phase === 'playing';
+  $('resumeTitle').textContent = saved.online ? `ルーム ${saved.code} が残っています` : '前回のローカル対局が残っています';
+  $('resumeDesc').textContent = (playing ? `対局中（${saved.match.game?.ply ?? 0}手目）` : '対局開始前') + (saved.online ? '・参加者は自動で再接続されます' : '');
+  $('resumeBox').hidden = false;
+  $('btnResume').onclick = () => resumeHost(saved);
+  $('btnResumeDiscard').onclick = () => { clearSavedHostRoom(); $('resumeBox').hidden = true; };
+}
+}
+function resumeHost(data) {
+  enterRoom(new HostSession(handlers, { online: !!data.online, name: playerName(), resume: data }));
+  toast('対局を再開しました');
 }
 
 function enterRoom(s) {
-  session?.close();
-  session = s;
+  session?.close({ keepSaved: true });
   myAuto?.close(); myAuto = null;
-  snap = null; sel = null; aiInfo = {}; roomCode = null;
+  snap = null; sel = null; aiInfo = {}; roomCode = null; pendingPly = -1; lastPly = -1;
   $('roomCodeBox').hidden = true;
+  $('resumeBox').hidden = true;
   $('home').hidden = true;
   $('room').hidden = false;
+  session = s;
   buildBoard();
   render();
+  window.scrollTo(0, 0);
 }
 
 function setRoomCode(code) {
+  if (roomCode === code) return;
   roomCode = code;
   $('roomCode').textContent = code;
   $('roomCodeBox').hidden = false;
@@ -99,26 +134,51 @@ function setRoomCode(code) {
   history.replaceState(null, '', url);
 }
 
+const inviteUrl = () => location.origin + location.pathname + '?room=' + roomCode;
+async function copyText(text, done) {
+  try { await navigator.clipboard.writeText(text); toast(done); } catch { window.prompt('コピーしてください', text); }
+}
 $('btnCopy').onclick = async () => {
-  const url = location.origin + location.pathname + '?room=' + roomCode;
-  try { await navigator.clipboard.writeText(url); toast('招待リンクをコピーしました'); } catch { prompt('このリンクを送ってください', url); }
+  const url = inviteUrl();
+  if (navigator.share && matchMedia('(pointer: coarse)').matches) {
+    try { await navigator.share({ title: '四人将棋ダブルス', text: `ルームコード ${roomCode}`, url }); return; } catch (e) { if (e.name === 'AbortError') return; }
+  }
+  copyText(url, '招待リンクをコピーしました');
 };
-$('btnLeave').onclick = () => {
-  if (snap?.phase === 'playing' && !confirm('対局を離れますか？' + (session.isHost && !(session instanceof HttpSession) ? '（ホストが離れるとルームは閉じます）' : ''))) return;
+$('btnCopyCode').onclick = () => copyText(roomCode, 'ルームコードをコピーしました');
+
+$('btnLeave').onclick = async () => {
+  const isOnlineHost = session instanceof HostSession && session.online;
+  let msg = null;
+  if (snap?.phase === 'playing') msg = '対局を離れますか？';
+  if (isOnlineHost && (snap?.phase === 'playing' || session.peerCount > 0)) msg = 'ルームを閉じますか？参加者との対局は終了します。';
+  if (msg && !(await ask(msg))) return;
   session?.close(); session = null; snap = null;
   myAuto?.close(); myAuto = null;
   const url = new URL(location.href); url.search = ''; history.replaceState(null, '', url);
   $('room').hidden = true; $('home').hidden = false;
   $('status').textContent = ''; $('status').className = 'status';
+  document.title = BASE_TITLE;
 };
-$('btnResign').onclick = () => {
+$('btnResign').onclick = async () => {
   const seats = mySeats();
   if (!seats.length) return;
   const turn = snap.game.pos.turn;
   const seat = seats.includes(turn) ? turn : seats[0];
-  if (confirm(`${SEAT_NAMES[seat]}の席で投了しますか？（チームの負けになります）`)) session.send({ t: 'resign', seat });
+  if (await ask(`${SEAT_NAMES[seat]}の席で投了しますか？（チームの負けになります）`)) session.send({ t: 'resign', seat });
 };
 $('viewSelect').onchange = () => render();
+
+// 対局中にうっかりタブを閉じない
+// （ホストは同じタブで再読込すれば再開できるので、確認は参加者の対局中だけ）
+window.addEventListener('beforeunload', (e) => {
+  if (snap?.phase === 'playing' && session && !(session instanceof HostSession) && mySeats().length) { e.preventDefault(); e.returnValue = ''; }
+});
+
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && sel) { sel = null; render(); }
+});
+document.addEventListener('visibilitychange', () => { if (!document.hidden) document.title = BASE_TITLE; });
 
 // ---------- 状態 ----------
 function mySeats() {
@@ -135,6 +195,7 @@ function viewSeat() {
 }
 function canAct() {
   if (!(snap && snap.phase === 'playing' && snap.game && !snap.game.over)) return false;
+  if (pendingPly === snap.game.ply) return false;
   const t = snap.game.pos.turn;
   if (!mySeats().includes(t)) return false;
   // アルゴリズム席は AI が指す（「手動」設定のときだけ練習用に手で指せる）
@@ -142,12 +203,24 @@ function canAct() {
 }
 
 let lastPly = -1;
+let wasMyTurn = false;
 function onSnapshot() {
-  pos = snap.game ? Position.fromJSON(snap.game.pos) : Position.initial();
+  let p;
+  try { p = snap.game ? Position.fromJSON(snap.game.pos) : Position.initial(); } catch (e) { console.warn('bad state', e); return; }
+  pos = p;
   const ply = snap.game ? snap.game.ply : -1;
-  if (ply !== lastPly) { sel = null; lastPly = ply; }
+  const plyChanged = ply !== lastPly;
+  if (plyChanged) {
+    sel = null;
+    if (lastPly >= 0 && ply > lastPly && snap.game?.lastMove) playClack();
+    lastPly = ply;
+  }
+  if (pendingPly >= 0 && pendingPly !== ply) pendingPly = -1;
   legal = canAct() ? pos.legalMoves(pos.turn) : [];
-  render();
+  const myTurn = legal.length > 0;
+  if (myTurn && !wasMyTurn && document.hidden) document.title = '● あなたの番 ― ' + BASE_TITLE;
+  wasMyTurn = myTurn;
+  render(plyChanged);
   driveMyAI();
 }
 
@@ -157,8 +230,8 @@ const cells = [];
 function buildBoard() {
   if (cells.length) return;
   for (let i = 0; i < 81; i++) {
-    const d = document.createElement('div');
-    d.className = 'cell';
+    const d = el('div', 'cell');
+    d.setAttribute('role', 'gridcell');
     d.addEventListener('click', () => onCellClick(Number(d.dataset.sq)));
     boardEl.appendChild(d);
     cells.push(d);
@@ -167,12 +240,9 @@ function buildBoard() {
 const mapSq = (v, cx, cy) => { const [bx, by] = rot(v, cx - 4, cy - 4); return (by + 4) * 9 + (bx + 4); };
 
 function pieceEl(owner, t, angle) {
-  const p = document.createElement('div');
-  p.className = 'piece t' + team(owner) + (t >= 6 ? ' promoted' : '') + (t === 7 ? ' small' : '');
-  if (angle) p.style.transform = `rotate(${angle}deg)`;
-  const s = document.createElement('span');
-  s.textContent = PIECE_NAMES[t];
-  p.appendChild(s);
+  const p = el('div', 'piece t' + team(owner) + (t >= 6 ? ' promoted' : '') + (t === 7 ? ' small' : ''));
+  if (angle) { p.style.transform = `rotate(${angle}deg)`; p.style.setProperty('--rot', `rotate(${angle}deg)`); }
+  p.appendChild(el('span', '', PIECE_NAMES[t]));
   return p;
 }
 
@@ -181,7 +251,7 @@ function targetsOf() {
   return legal.filter((m) => (sel.from != null ? !isDrop(m) && mFrom(m) === sel.from : isDrop(m) && mDrop(m) === sel.drop));
 }
 
-function render() {
+function render(animate = false) {
   if (!session) return;
   const v = viewSeat();
   const b = pos.board;
@@ -189,28 +259,30 @@ function render() {
   const last = snap?.game?.lastMove;
   const checked = new Set();
   if (snap?.phase === 'playing' || snap?.phase === 'ended') for (let p = 0; p < 4; p++) if (pos.inCheck(p)) checked.add(pos.kings[p]);
+  boardEl.classList.toggle('can-act', legal.length > 0);
 
   for (let cy = 0; cy < 9; cy++) {
     for (let cx = 0; cx < 9; cx++) {
       const sq = mapSq(v, cx, cy);
-      const el = cells[cy * 9 + cx];
-      el.dataset.sq = sq;
-      el.className = 'cell';
-      if (last && (last.to === sq || last.from === sq)) el.classList.add('last');
-      if (sel && sel.from === sq) el.classList.add('sel');
-      if (tg.has(sq)) { el.classList.add('target'); if (b[sq]) el.classList.add('cap'); }
-      if (checked.has(sq) && (b[sq] & 15) === KING) el.classList.add('check');
-      el.replaceChildren();
-      const c = b[sq];
-      if (c) el.appendChild(pieceEl(c >> 4, c & 15, ANG[c >> 4] - ANG[v]));
-      el.title = `${sqFile(sq)}${KAN[((sq / 9) | 0) + 1]}`;
+      const c = cells[cy * 9 + cx];
+      c.dataset.sq = sq;
+      c.className = 'cell';
+      if (last && (last.to === sq || last.from === sq)) c.classList.add('last');
+      if (animate && last && last.to === sq) c.classList.add('moved');
+      if (sel && sel.from === sq) c.classList.add('sel');
+      if (tg.has(sq)) { c.classList.add('target'); if (b[sq]) c.classList.add('cap'); }
+      if (checked.has(sq) && (b[sq] & 15) === KING) c.classList.add('check');
+      c.replaceChildren();
+      const pc = b[sq];
+      if (pc) c.appendChild(pieceEl(pc >> 4, pc & 15, ANG[pc >> 4] - ANG[v]));
+      c.title = `${sqFile(sq)}${KAN[((sq / 9) | 0) + 1]}`;
     }
   }
   // 座標ラベル
   const top = $('labelsTop'), right = $('labelsRight');
   top.replaceChildren(); right.replaceChildren();
   for (let i = 0; i < 9; i++) {
-    const a = document.createElement('div'), r = document.createElement('div');
+    const a = el('div'), r = el('div');
     const sqT = mapSq(v, i, 0), sqR = mapSq(v, 8, i);
     if (v % 2 === 0) { a.textContent = sqFile(sqT); r.textContent = KAN[((sqR / 9) | 0) + 1]; }
     else { a.textContent = KAN[((sqT / 9) | 0) + 1]; r.textContent = sqFile(sqR); }
@@ -222,35 +294,41 @@ function render() {
   renderClocks();
 }
 
+function occupantText(s, seat) {
+  if (!s) return '';
+  if (s.kind === 'ai') return '内蔵AI';
+  if (s.kind === 'open') return '空席';
+  return (seat >= 2 ? `${s.name}のAI` : s.name);
+}
+
 function renderHands(v) {
   const turn = snap?.phase === 'playing' ? pos.turn : -1;
+  const act = legal.length > 0;
   for (let seat = 0; seat < 4; seat++) {
     const k = (seat - v + 4) % 4;
     const slot = $('slot-' + SLOT[k]);
-    const h = document.createElement('div');
-    h.className = 'hand' + (k % 2 === 1 ? ' vertical' : '') + (seat === turn ? ' active' : '');
+    const h = el('div', 'hand' + (k % 2 === 1 ? ' vertical' : '') + (seat === turn ? ' active' : ''));
     const s = snap?.seats[seat];
-    const who = document.createElement('div');
-    who.className = 'who';
-    const occupant = !s ? '' : s.kind === 'ai' ? 'AI' : s.kind === 'open' ? '空席' : s.name;
-    who.innerHTML = `<b>${SEAT_NAMES[seat]}</b>${TEAM_NAMES[team(seat)]}・${ROLE(seat)}<br>`;
-    const occ = document.createElement('span');
-    if (s && s.kind === 'human' && s.online !== null) occ.innerHTML = `<i class="dot ${s.online ? 'on' : 'off'}"></i>`;
-    occ.append(occupant + (s && s.owner === session.clientId ? '（あなた）' : ''));
+    const who = el('div', 'who');
+    const nm = el('b', '', SEAT_NAMES[seat]);
+    who.append(nm, el('i', 'team-chip t' + team(seat)), document.createTextNode(TEAM_NAMES[team(seat)]));
+    const occ = el('span', 'occ');
+    if (s && s.kind === 'human' && s.online !== null) occ.appendChild(el('i', `dot ${s.online ? 'on' : 'off'}`));
+    occ.append(occupantText(s, seat) + (s && s.owner === session.clientId ? '（あなた）' : ''));
+    occ.title = occ.textContent;
     who.appendChild(occ);
     h.appendChild(who);
-    const clock = document.createElement('div');
-    clock.className = 'clock'; clock.id = 'clock' + seat;
+    const clock = el('div', 'clock'); clock.id = 'clock' + seat;
     h.appendChild(clock);
-    const pieces = document.createElement('div');
-    pieces.className = 'pieces';
+    const pieces = el('div', 'pieces');
     for (const t of HAND_TYPES) {
       const n = pos.hands[seat * 5 + t];
       if (!n) continue;
-      const hp = document.createElement('div');
-      hp.className = 'hpiece' + (sel && sel.drop === t && seat === pos.turn ? ' sel' : '');
+      const mine = act && seat === pos.turn;
+      const hp = el('div', 'hpiece' + (mine ? ' can' : '') + (sel && sel.drop === t && seat === pos.turn ? ' sel' : ''));
+      hp.title = `${PIECE_NAMES[t]} ×${n}`;
       hp.appendChild(pieceEl(seat, t, 0));
-      if (n > 1) { const c = document.createElement('span'); c.className = 'cnt'; c.textContent = n; hp.appendChild(c); }
+      if (n > 1) hp.appendChild(el('span', 'cnt', String(n)));
       hp.addEventListener('click', () => onHandClick(seat, t));
       pieces.appendChild(hp);
     }
@@ -262,14 +340,46 @@ function renderHands(v) {
 function renderSide() {
   const g = snap?.game;
   const ti = $('turnInfo');
-  if (!snap) ti.textContent = '接続中…';
-  else if (snap.phase === 'lobby') ti.textContent = '対局開始待ち';
-  else if (snap.phase === 'ended' && g?.result) ti.textContent = `${TEAM_NAMES[g.result.winnerTeam]}チームの勝ち（${g.result.reason}）`;
-  else if (g) {
+  const banner = $('turnBanner');
+  banner.className = 'turn-banner';
+  ti.replaceChildren();
+  let bannerText = '';
+  if (!snap) ti.textContent = '接続しています…';
+  else if (snap.phase === 'lobby') {
+    ti.append('対局開始待ち');
+    ti.appendChild(el('span', 'sub', session.isHost ? '座席を決めて「対局開始」を押してください' : '空席に座って、ホストの開始を待ってください'));
+  } else if (snap.phase === 'ended' && g?.result) {
+    ti.append(`${TEAM_NAMES[g.result.winnerTeam]}チームの勝ち`);
+    ti.appendChild(el('span', 'sub', g.result.reason));
+  } else if (g) {
     const t = pos.turn;
-    ti.textContent = `${SEAT_NAMES[t]}（${TEAM_NAMES[team(t)]}・${ROLE(t)}）の手番` + (canAct() ? ' ― あなたの番です' : (snap.seats[t].kind === 'ai' || (t >= 2 && snap.seats[t].kind === 'human')) ? ' ― AI 思考中…' : '');
+    const s = snap.seats[t];
+    ti.append(`${SEAT_NAMES[t]}の手番`);
+    let sub = `${TEAM_NAMES[team(t)]}・${ROLE(t)}`;
+    if (canAct()) { sub += ' ― あなたの番です'; bannerText = sel ? '移動先を選んでください' + (matchMedia('(hover: hover)').matches ? '（Esc で取り消し）' : '') : 'あなたの番です。動かす駒を選んでください'; banner.classList.add('mine'); }
+    else if (pendingPly === g.ply) bannerText = '送信中…';
+    else if (s.kind === 'ai' || (t >= 2 && s.kind === 'human')) { sub += ' ― AI 思考中…'; bannerText = `${SEAT_NAMES[t]}のAIが考えています`; }
+    else bannerText = `${s.name || SEAT_NAMES[t]}さんの手番です`;
+    ti.appendChild(el('span', 'sub', sub));
   }
-  $('scores').innerHTML = `<span>先手(南北) <b>${pos.teamScore(0)}</b>点</span><span>後手(西東) <b>${pos.teamScore(1)}</b>点</span>`;
+  banner.textContent = bannerText;
+  // ロビーでは盤のすぐ下に開始ボタン（サイドパネルまでスクロールしなくて済むように）
+  if (snap && snap.phase === 'lobby' && session.isHost) {
+    const open = snap.seats.filter((s) => s.kind === 'open').length;
+    if (open) banner.textContent = `空席が${open}つあります。参加者を待つか、座席を内蔵AIにしてください`;
+    else {
+      const st = el('button', 'primary', '対局開始');
+      st.onclick = () => session.send({ t: 'start' });
+      banner.replaceChildren(st);
+    }
+  }
+  const sc = $('scores');
+  sc.replaceChildren();
+  for (const tm of [0, 1]) {
+    const sp = el('span');
+    sp.append(el('i', 'team-chip t' + tm), `${TEAM_NAMES[tm]} `, el('b', '', String(pos.teamScore(tm))), '点');
+    sc.appendChild(sp);
+  }
 
   // 座席
   const seatsEl = $('seats');
@@ -277,23 +387,29 @@ function renderSide() {
   const lobby = snap && snap.phase !== 'playing';
   for (let i = 0; i < 4; i++) {
     const s = snap?.seats[i];
-    const row = document.createElement('div');
-    row.className = 'seat' + (snap?.phase === 'playing' && pos.turn === i ? ' turn' : '');
-    row.innerHTML = `<div class="sname">${SEAT_NAMES[i]}<small>${TEAM_NAMES[team(i)]}・${ROLE(i)}</small></div>`;
-    const mid = document.createElement('div');
+    const row = el('div', 'seat' + (snap?.phase === 'playing' && pos.turn === i ? ' turn' : ''));
+    const nm = el('div', 'sname', SEAT_NAMES[i]);
+    const small = el('small');
+    small.append(el('i', 'team-chip t' + team(i)), `${TEAM_NAMES[team(i)]}・${ROLE(i)}`);
+    nm.appendChild(small);
+    row.appendChild(nm);
+    const mid = el('div', 'occ');
     if (s) {
-      if (s.kind === 'human') mid.innerHTML = (s.online !== null ? `<i class="dot ${s.online ? 'on' : 'off'}"></i>` : '');
-      mid.append(s.kind === 'ai' ? '内蔵AI（ホストが実行）' : s.kind === 'open' ? '空席' : (i >= 2 ? `${s.name}のAI` + (s.engine ? `（${s.engine}）` : '') : s.name) + (s.owner === session.clientId ? '（あなた）' : ''));
+      if (s.kind === 'human' && s.online !== null) mid.appendChild(el('i', `dot ${s.online ? 'on' : 'off'}`));
+      mid.append(s.kind === 'ai' ? '内蔵AI（ホストが実行）' : s.kind === 'open' ? '空席' : (i >= 2 ? `${s.name}のAI` + (s.engine ? `（${s.engine}）` : '') : s.name));
+      if (s.owner === session.clientId) mid.appendChild(el('span', 'you', 'あなた'));
+      mid.title = mid.textContent;
     }
     row.appendChild(mid);
-    const ctl = document.createElement('div');
+    const ctl = el('div');
     if (s && lobby) {
       if (session.isHost) {
-        const selEl = document.createElement('select');
+        const selEl = el('select');
+        selEl.setAttribute('aria-label', `${SEAT_NAMES[i]}の席`);
         const opts = [['open', '空席'], ['me', i >= 2 ? '自分のAI' : '自分']];
-        if (snap.allowAI) opts.push(['ai', '内蔵AI（ホスト）']);
+        if (snap.allowAI) opts.push(['ai', '内蔵AI']);
         if (s.kind === 'human' && s.owner !== session.clientId) opts.push(['other', s.name]);
-        for (const [val, label] of opts) { const o = document.createElement('option'); o.value = val; o.textContent = label; selEl.appendChild(o); }
+        for (const [val, label] of opts) { const o = el('option', '', label); o.value = val; selEl.appendChild(o); }
         selEl.value = s.kind === 'human' ? (s.owner === session.clientId ? 'me' : 'other') : s.kind;
         selEl.onchange = () => {
           const val = selEl.value;
@@ -302,11 +418,11 @@ function renderSide() {
         };
         ctl.appendChild(selEl);
       } else if (s.kind === 'open') {
-        const bt = document.createElement('button'); bt.className = 'small primary'; bt.textContent = i >= 2 ? '自分のAIで座る' : '座る';
+        const bt = el('button', 'small primary', i >= 2 ? '自分のAIで座る' : '座る');
         bt.onclick = () => session.send({ t: 'sit', seat: i, name: playerName(), engine: i >= 2 ? ENGINE_LABEL[aiCfg.type] : '' });
         ctl.appendChild(bt);
       } else if (s.owner === session.clientId) {
-        const bt = document.createElement('button'); bt.className = 'small'; bt.textContent = '立つ';
+        const bt = el('button', 'small ghost', '立つ');
         bt.onclick = () => session.send({ t: 'leave', seat: i });
         ctl.appendChild(bt);
       }
@@ -321,37 +437,42 @@ function renderSide() {
   if (snap && lobby) {
     if (session.isHost) {
       const c = snap.config;
-      const timed = document.createElement('label');
-      timed.innerHTML = `<input type="checkbox" ${c.timed ? 'checked' : ''}> 持ち時間あり（人間10分+5秒 / AI 1手10秒 / 25分で点数判定）`;
-      timed.querySelector('input').onchange = (e) => session.send({ t: 'config', config: { timed: e.target.checked } });
+      const timed = el('label');
+      const cb = el('input'); cb.type = 'checkbox'; cb.checked = !!c.timed;
+      cb.onchange = (e) => session.send({ t: 'config', config: { timed: e.target.checked } });
+      timed.append(cb, '持ち時間あり（大会ルール）');
       lc.appendChild(timed);
-      if (snap.allowAI) {
-        const ai = document.createElement('label');
-        ai.innerHTML = 'AI の思考時間 <select><option value="500">0.5秒</option><option value="1500">1.5秒</option><option value="3000">3秒</option><option value="6000">6秒</option><option value="9000">9秒</option></select>';
-        const s = ai.querySelector('select'); s.value = String(c.aiThinkMs);
+      if (snap.allowAI && snap.seats.some((s) => s.kind === 'ai')) {
+        const ai = el('label', '', '内蔵AIの思考時間');
+        const s = el('select');
+        for (const [v, t] of [[500, '0.5秒'], [1500, '1.5秒'], [3000, '3秒'], [6000, '6秒'], [9000, '9秒']]) { const o = el('option', '', t); o.value = String(v); s.appendChild(o); }
+        s.value = String(c.aiThinkMs);
         s.onchange = () => session.send({ t: 'config', config: { aiThinkMs: Number(s.value) } });
+        ai.appendChild(s);
         lc.appendChild(ai);
       }
-      const row = document.createElement('div'); row.className = 'row gap';
+      const row = el('div', 'row gap start-row');
+      const openSeats = snap.seats.filter((s) => s.kind === 'open').length;
       if (snap.phase === 'ended') {
-        const again = document.createElement('button'); again.className = 'primary'; again.textContent = '同じ席で再戦';
+        const again = el('button', 'primary', '同じ席で再戦');
         again.onclick = () => { session.send({ t: 'reset' }); session.send({ t: 'start' }); };
-        const back = document.createElement('button'); back.textContent = '席を変える';
+        const back = el('button', '', '席を変える');
         back.onclick = () => session.send({ t: 'reset' });
         row.append(again, back);
       } else {
-        const st = document.createElement('button'); st.className = 'primary'; st.textContent = '対局開始';
+        const st = el('button', 'primary', openSeats ? `空席が${openSeats}つあります` : '対局開始');
+        st.disabled = openSeats > 0;
         st.onclick = () => session.send({ t: 'start' });
         row.append(st);
       }
       lc.appendChild(row);
       if (session instanceof HostSession && session.online) {
-        const note = document.createElement('div'); note.className = 'ai-info';
-        note.textContent = '相手にルームコードか招待リンクを送ってください。参加者は空席に「座る」ことができます。';
-        lc.appendChild(note);
+        lc.appendChild(el('div', 'note', openSeats
+          ? '相手にルームコードか招待リンクを送ってください。参加者は空席に「座る」ことができます。空席を内蔵AIにすれば今すぐ始められます。'
+          : '参加者が揃いました。'));
       }
     } else {
-      lc.textContent = snap.phase === 'ended' ? 'ホストが再戦を準備中です' : '空席に座って、ホストの開始を待ってください';
+      lc.appendChild(el('div', 'note', snap.phase === 'ended' ? 'ホストが再戦を準備しています' : '空席に座って、ホストの開始を待ってください'));
     }
   }
 
@@ -362,38 +483,51 @@ function renderSide() {
     log.replaceChildren();
     let n = 0;
     for (const t of items) {
-      const li = document.createElement('li');
-      const sys = /パス|終局/.test(t);
-      if (sys) li.className = 'sys'; else n++;
+      const li = el('li', '', t);
+      if (/パス|終局/.test(t)) li.className = 'sys'; else n++;
       li.value = n;
-      li.textContent = t;
       log.appendChild(li);
     }
     log.scrollTop = log.scrollHeight;
   }
   $('btnResign').hidden = !(snap?.phase === 'playing' && mySeats().length);
+  // 対局中は自分のAI設定を変更できない
+  const locked = snap?.phase === 'playing' && mySeats().some((x) => x >= 2);
+  for (const id of ['aiType', 'aiThink', 'aiUrl', 'aiTest']) $(id).disabled = locked;
 }
 
 function renderOverlay() {
   const ov = $('overlay');
   const g = snap?.game;
   if (snap?.phase === 'ended' && g?.result) {
+    if (ov.dataset.ply === String(g.ply)) return;
+    ov.dataset.ply = String(g.ply);
     const r = g.result;
     const mine = mySeats();
     const myTeam = mine.length ? team(mine[0]) : -1;
-    ov.innerHTML = `<div class="big">${myTeam < 0 ? '' : myTeam === r.winnerTeam ? '勝ち！ ' : '負け… '}${TEAM_NAMES[r.winnerTeam]}チームの勝ち</div>`
-      + `<div>${r.reason}</div><div>点数 先手 ${r.scores?.[0] ?? '-'} / 後手 ${r.scores?.[1] ?? '-'}</div>`;
-    const close = document.createElement('button'); close.className = 'small'; close.textContent = '盤面を見る';
+    const card = el('div', 'result-card' + (myTeam === r.winnerTeam ? ' win' : ''));
+    if (myTeam >= 0) card.appendChild(el('p', 'verdict', myTeam === r.winnerTeam ? '勝ち' : '負け'));
+    card.appendChild(el('p', 'winner', `${TEAM_NAMES[r.winnerTeam]}チームの勝ち`));
+    card.appendChild(el('p', 'reason', r.reason));
+    card.appendChild(el('p', 'reason', `点数 ${TEAM_NAMES[0]} ${r.scores?.[0] ?? '-'} ／ ${TEAM_NAMES[1]} ${r.scores?.[1] ?? '-'}`));
+    const row = el('div', 'row gap');
+    const close = el('button', 'small', '盤面を見る');
     close.onclick = () => { ov.hidden = true; };
-    ov.appendChild(close);
-    if (ov.dataset.ply !== String(g.ply)) { ov.hidden = false; ov.dataset.ply = String(g.ply); }
+    row.appendChild(close);
+    if (session?.isHost) {
+      const again = el('button', 'small primary', '同じ席で再戦');
+      again.onclick = () => { session.send({ t: 'reset' }); session.send({ t: 'start' }); };
+      row.appendChild(again);
+    }
+    card.appendChild(row);
+    ov.replaceChildren(card);
+    ov.hidden = false;
   } else { ov.hidden = true; ov.dataset.ply = ''; }
 }
 
 function renderAiInfo() {
-  const el = $('aiInfo');
   // 大会ルール: 人間がAIの評価を参考にしないよう、評価値は表示しない
-  el.textContent = Object.entries(aiInfo).map(([s, i]) => {
+  $('aiInfo').textContent = Object.entries(aiInfo).map(([s, i]) => {
     const who = `${SEAT_NAMES[s]}AI`;
     if (i.thinking) return `${who}: 思考中…`;
     if (i.error) return `${who}: ${i.error}`;
@@ -409,14 +543,16 @@ function setupAiPanel() {
   const sync = () => {
     $('aiThinkRow').hidden = aiCfg.type !== 'builtin';
     $('aiHttpRow').hidden = aiCfg.type !== 'http';
+    $('aiSummary').textContent = ENGINE_LABEL[aiCfg.type] + (aiCfg.type === 'builtin' ? ` ・ ${aiCfg.thinkMs / 1000}秒` : '');
   };
   sync();
+  if (aiCfg.type === 'http') $('aiPanel').open = true;
   const changed = () => {
     aiCfg.type = type.value; aiCfg.thinkMs = Number(think.value); aiCfg.url = url.value.trim();
     saveAiCfg(); sync();
     // 着席中のアルゴリズム席の表示を更新
-    for (const seat of mySeats()) if (seat >= 2 && snap?.phase !== 'playing') session.send({ t: 'sit', seat, name: playerName(), engine: ENGINE_LABEL[aiCfg.type] });
-    onSnapshotSafe();
+    if (session && snap?.phase !== 'playing') for (const seat of mySeats()) if (seat >= 2) session.send({ t: 'sit', seat, name: playerName(), engine: ENGINE_LABEL[aiCfg.type] });
+    if (snap) onSnapshot(); else render();
   };
   type.onchange = changed; think.onchange = changed; url.onchange = changed;
   $('aiTest').onclick = async () => {
@@ -426,10 +562,9 @@ function setupAiPanel() {
     g.pos.turn = 2;
     const t0 = Date.now();
     const r = await callHttpAI(url.value.trim(), buildRequest(g, 2, 9000), 10000);
-    res.textContent = r.move !== null ? `OK: 指し手を受信（${Date.now() - t0}ms）` : `NG: ${r.error || 'パスが返りました'}`;
+    res.textContent = r.move !== null ? `OK：指し手を受信（${Date.now() - t0}ms）` : `NG：${r.error || 'パスが返りました'}`;
   };
 }
-function onSnapshotSafe() { if (snap) onSnapshot(); else render(); }
 setupAiPanel();
 
 const fmt = (ms) => {
@@ -438,31 +573,32 @@ const fmt = (ms) => {
   return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
 };
 function renderClocks() {
-  if (!snap) return;
+  if (!snap || !session) return;
   const ck = snap.clock, c = snap.config;
   const now = Date.now() - offset;
   for (let seat = 0; seat < 4; seat++) {
-    const el = $('clock' + seat);
-    if (!el) continue;
-    el.classList.remove('low');
-    if (!c.timed) { el.textContent = ''; continue; }
+    const ce = $('clock' + seat);
+    if (!ce) continue;
+    ce.classList.remove('low');
+    if (!c.timed) { ce.textContent = ''; continue; }
     const active = snap.phase === 'playing' && ck && pos.turn === seat;
     if (seat < 2) {
       let bank = ck ? ck.bank[seat] : c.humanBankMs;
       if (active) bank -= now - ck.turnStart;
-      if (bank > 0) el.textContent = fmt(bank);
+      if (bank > 0) { ce.textContent = fmt(bank); if (active && bank < 60000) ce.classList.add('low'); }
       else {
         const rem = active ? ck.deadline - now : c.humanByoMs;
-        el.textContent = '秒読み ' + Math.max(0, rem / 1000).toFixed(1);
-        el.classList.add('low');
+        ce.textContent = '秒読み ' + Math.max(0, rem / 1000).toFixed(1);
+        ce.classList.add('low');
       }
-    } else {
-      if (active) { const rem = ck.deadline - now; el.textContent = Math.max(0, rem / 1000).toFixed(1) + '秒'; if (rem < 3000) el.classList.add('low'); }
-      else el.textContent = '1手' + c.aiMoveMs / 1000 + '秒';
-    }
+    } else if (active) {
+      const rem = ck.deadline - now;
+      ce.textContent = Math.max(0, rem / 1000).toFixed(1) + '秒';
+      if (rem < 3000) ce.classList.add('low');
+    } else ce.textContent = '1手' + c.aiMoveMs / 1000 + '秒';
   }
   const gc = $('gameClock');
-  if (c.timed && ck?.gameDeadline && snap.phase === 'playing') gc.textContent = '対局残り ' + fmt(ck.gameDeadline - now) + '（0で点数判定）';
+  if (c.timed && ck?.gameDeadline && snap.phase === 'playing') gc.textContent = '残り ' + fmt(ck.gameDeadline - now);
   else gc.textContent = c.timed ? '25分で点数判定' : '持ち時間なし';
 }
 setInterval(renderClocks, 200);
@@ -473,8 +609,10 @@ function onCellClick(sq) {
   const tgs = targetsOf().filter((m) => mTo(m) === sq);
   if (tgs.length) { doMove(tgs); return; }
   const c = pos.board[sq];
-  if (c && (c >> 4) === pos.turn && !(sel && sel.from === sq)) sel = { from: sq };
-  else sel = null;
+  if (c && (c >> 4) === pos.turn && !(sel && sel.from === sq)) {
+    sel = { from: sq };
+    if (!targetsOf().length) toast('その駒は動かせません');
+  } else sel = null;
   render();
 }
 function onHandClick(seat, t) {
@@ -484,31 +622,78 @@ function onHandClick(seat, t) {
 }
 async function doMove(cands) {
   let m = cands[0];
+  const ply = snap.game.ply;
   if (cands.length > 1) {
     const promo = await askPromote();
-    if (promo === null) return;
+    if (promo === null || !snap?.game || snap.game.ply !== ply) return;
     m = cands.find((x) => !!mPromo(x) === promo) ?? cands[0];
   }
   const turn = pos.turn;
   sel = null;
-  session.send({ t: 'move', seat: turn, move: m, ply: snap.game.ply });
+  pendingPly = ply;   // 反映されるまで二重送信しない
+  legal = [];
+  render();
+  session.send({ t: 'move', seat: turn, move: m, ply });
+  // 応答が来ないまま固まらないように
+  setTimeout(() => { if (pendingPly === ply && snap?.game?.ply === ply) { pendingPly = -1; onSnapshot(); } }, 6000);
 }
 function askPromote() {
   const d = $('promoDialog');
   return new Promise((resolve) => {
     let done = false;
-    const fin = (v) => { if (done) return; done = true; d.close(); resolve(v); };
+    const fin = (v) => { if (done) return; done = true; if (d.open) d.close(); resolve(v); };
     $('promoYes').onclick = () => fin(true);
     $('promoNo').onclick = () => fin(false);
     d.onclose = () => fin(null);
     d.showModal();
+    $('promoYes').focus();
   });
+}
+function ask(text) {
+  const d = $('confirmDialog');
+  $('confirmText').textContent = text;
+  return new Promise((resolve) => {
+    let done = false;
+    const fin = (v) => { if (done) return; done = true; if (d.open) d.close(); resolve(v); };
+    $('confirmYes').onclick = () => fin(true);
+    $('confirmNo').onclick = () => fin(false);
+    d.onclose = () => fin(false);
+    d.showModal();
+    $('confirmNo').focus();
+  });
+}
+
+// ---------- 駒音（WebAudio で短い木の音） ----------
+let soundOn = localStorage.getItem('sound') !== 'off';
+let actx = null;
+const btnSound = $('btnSound');
+const syncSound = () => { btnSound.textContent = soundOn ? '音 オン' : '音 オフ'; btnSound.setAttribute('aria-pressed', String(soundOn)); };
+syncSound();
+btnSound.onclick = () => { soundOn = !soundOn; localStorage.setItem('sound', soundOn ? 'on' : 'off'); syncSound(); if (soundOn) playClack(); };
+function playClack() {
+  if (!soundOn) return;
+  try {
+    actx ||= new (window.AudioContext || window.webkitAudioContext)();
+    if (actx.state === 'suspended') actx.resume();
+    const t = actx.currentTime;
+    const len = Math.floor(actx.sampleRate * 0.06);
+    const buf = actx.createBuffer(1, len, actx.sampleRate);
+    const d = buf.getChannelData(0);
+    for (let i = 0; i < len; i++) d[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / len, 4);
+    const src = actx.createBufferSource(); src.buffer = buf;
+    const bp = actx.createBiquadFilter(); bp.type = 'bandpass'; bp.frequency.value = 1700; bp.Q.value = 2.5;
+    const g = actx.createGain(); g.gain.setValueAtTime(0.5, t); g.gain.exponentialRampToValueAtTime(0.001, t + 0.08);
+    src.connect(bp).connect(g).connect(actx.destination);
+    src.start(t);
+  } catch { /* 音が出せない環境は無視 */ }
 }
 
 let toastTimer = null;
 function toast(t) {
-  const el = $('toast');
-  el.textContent = t; el.hidden = false;
+  const te = $('toast');
+  te.textContent = t; te.hidden = false;
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => { el.hidden = true; }, 3000);
+  toastTimer = setTimeout(() => { te.hidden = true; }, 3200);
 }
+
+boot();

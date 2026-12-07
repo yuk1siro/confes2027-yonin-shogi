@@ -2,73 +2,96 @@
 <html lang="ja">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>四人将棋ダブルス オンライン対戦</title>
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>四人将棋ダブルス</title>
 <meta name="description" content="中国地区高専コンピュータフェスティバル2027 競技部門「四人将棋（ダブルス）」の練習用オンライン対戦サイト">
-<link rel="stylesheet" href="css/style.css?v=4">
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpath d='M16 2 26 7 29 30H3L6 7Z' fill='%23e8c98a' stroke='%23553' stroke-width='2'/%3E%3Ctext x='16' y='24' font-size='14' text-anchor='middle' fill='%23222'%3E王%3C/text%3E%3C/svg%3E">
-<script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
-<script src="https://unpkg.com/mqtt@5.10.1/dist/mqtt.min.js"></script>
+<meta name="theme-color" content="#f5f2eb" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#171614" media="(prefers-color-scheme: dark)">
+<link rel="stylesheet" href="css/style.css?v=5">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpath d='M16 2 26 7 29 30H3L6 7Z' fill='%23ecd9b0' stroke='%23332a1d' stroke-width='1.6'/%3E%3Ctext x='16' y='24' font-size='13' text-anchor='middle' fill='%231f1d1a' font-family='serif' font-weight='700'%3E王%3C/text%3E%3C/svg%3E">
+<script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js" defer></script>
+<script src="https://unpkg.com/mqtt@5.10.1/dist/mqtt.min.js" defer></script>
 </head>
 <body>
 <header class="topbar">
-  <a href="./" class="brand">四人将棋<span>ダブルス</span></a>
-  <div id="status" class="status"></div>
+  <a href="./" class="brand" id="brand"><span class="brand-mark" aria-hidden="true">四</span>四人将棋<small>ダブルス</small></a>
+  <div id="status" class="status" role="status" aria-live="polite"></div>
 </header>
 
 <!-- ホーム -->
 <main id="home" class="home">
   <section class="hero">
-    <h1>四人将棋（ダブルス）オンライン対戦</h1>
-    <p>中国地区高専コンピュータフェスティバル2027 競技部門ルールで、人間とアルゴリズムがペアを組んで戦う練習用サイトです。</p>
+    <p class="kicker">中国地区高専コンピュータフェスティバル 2027 ・ 競技部門</p>
+    <h1>人とアルゴリズムが<br>組んで指す、四人の将棋。</h1>
+    <p class="lead">南北と西東の二チームで戦う「四人将棋（ダブルス）」の練習場です。大会ルールどおりの持ち時間・手番・点数判定で、オンライン対戦やAIとの練習ができます。</p>
   </section>
 
-  <section class="card">
-    <label class="field">あなたの名前
-      <input id="nameInput" maxlength="20" placeholder="ゲスト">
-    </label>
-  </section>
-
-  <div class="modes">
-    <section class="card">
-      <h2>ルームを作る</h2>
-      <p>オンライン対戦の部屋を作り、コード（URL）を相手に送ります。北・東のアルゴリズム席は最初から AI です。</p>
-      <button id="btnHost" class="primary">ルームを作成</button>
-    </section>
-    <section class="card">
-      <h2>ルームに入る</h2>
-      <p>相手から受け取ったルームコードを入力します。</p>
-      <div class="row">
-        <input id="codeInput" maxlength="5" placeholder="コード (例 AB3CD)" class="code">
-        <button id="btnJoin" class="primary">参加</button>
-      </div>
-    </section>
-    <section class="card">
-      <h2>ひとりで練習</h2>
-      <p>ネット接続なしで、この端末だけで遊びます（AI 対戦・ひとりで複数席も可）。</p>
-      <button id="btnLocal">ローカル対局</button>
-    </section>
-    <section class="card" id="lanCard" hidden>
-      <h2>LAN サーバ</h2>
-      <p>このページは LAN サーバから配信されています。サーバ上の対局に参加します（外部ソルバーも HTTP で接続可能）。</p>
-      <button id="btnLan" class="primary">LAN 対局に参加</button>
-    </section>
+  <div class="resume" id="resumeBox" hidden>
+    <div>
+      <b id="resumeTitle">前回の対局が残っています</b>
+      <span id="resumeDesc" class="muted"></span>
+    </div>
+    <div class="row gap">
+      <button id="btnResume" class="primary">再開する</button>
+      <button id="btnResumeDiscard" class="ghost">破棄</button>
+    </div>
   </div>
 
-  <section class="card rules">
-    <h2>ルール早見表</h2>
-    <ul>
-      <li>9×9 盤。向かい合う <b>南・北 = 先手チーム</b>、<b>西・東 = 後手チーム</b>。南・西が人間、北・東がアルゴリズム。</li>
-      <li>各自 王・金2・銀2・飛・歩3。駒の動きは通常の将棋と同じ（自分の前方へ進む）。</li>
-      <li>手番は <b>南→西→北→東</b>。ただし <b>王手がかかった対局者に手番が移る</b>（複数なら指した人から時計回りで先の人）。</li>
-      <li>奥3段で成れる（歩が最奥段へ進むときは必ず成る）。取った駒は自分の持ち駒（ペアで共有しない）。</li>
-      <li>禁じ手: 王手放置・二歩（自分の歩のみ）・最奥段への歩打ち・味方の駒を取る。打ち歩詰め・千日手は OK。</li>
-      <li>誰か1人が詰んだら終局、詰んだ人の相手チームの勝ち。合法手がない（王手なし）ときはパス。</li>
-      <li>25分で決着しなければ点数判定（歩1 銀5 金6 と・成銀6 飛10 竜12、持ち駒は成る前、王は0）。同点は後手チームの勝ち。</li>
-      <li>持ち時間: 人間 1局10分（切れたら1手5秒）、アルゴリズム 1手10秒。時間切れはパス。</li>
-    </ul>
+  <section class="start">
+    <label class="name-field">
+      <span>あなたの名前</span>
+      <input id="nameInput" maxlength="20" placeholder="ゲスト" autocomplete="nickname">
+    </label>
+
+    <ol class="modes">
+      <li class="mode">
+        <div class="mode-text">
+          <h2>ルームを作る</h2>
+          <p>部屋を作り、コードか招待リンクを相手に送ります。北・東のアルゴリズム席は最初から内蔵AIです。</p>
+        </div>
+        <button id="btnHost" class="primary">ルームを作成</button>
+      </li>
+      <li class="mode">
+        <div class="mode-text">
+          <h2>ルームに入る</h2>
+          <p>受け取ったコード（5文字）か招待リンクを入力します。</p>
+        </div>
+        <form class="join" id="joinForm" autocomplete="off">
+          <input id="codeInput" maxlength="200" placeholder="AB3CD" class="code" aria-label="ルームコード" autocapitalize="characters" spellcheck="false">
+          <button id="btnJoin" class="primary" type="submit">参加</button>
+        </form>
+      </li>
+      <li class="mode">
+        <div class="mode-text">
+          <h2>ひとりで練習</h2>
+          <p>ネット接続なしで、この端末だけで遊びます。AI 同士の観戦や、ひとりで複数席を持つこともできます。</p>
+        </div>
+        <button id="btnLocal">ローカル対局</button>
+      </li>
+      <li class="mode" id="lanCard" hidden>
+        <div class="mode-text">
+          <h2>LAN サーバ</h2>
+          <p>このページは LAN サーバから配信されています。サーバ上の対局に参加します（外部ソルバーも HTTP で接続可能）。</p>
+        </div>
+        <button id="btnLan" class="primary">LAN 対局に参加</button>
+      </li>
+    </ol>
   </section>
-  <footer class="foot">非公式の練習用サイトです。 <a href="https://github.com/yuk1siro/confes2027-yonin-shogi" id="repoLink" target="_blank" rel="noopener">ソースコード</a></footer>
+
+  <section class="rules">
+    <h2>ルール早見表</h2>
+    <dl>
+      <dt>盤と組</dt><dd>9×9 盤。向かい合う <b>南・北 = 先手チーム</b>、<b>西・東 = 後手チーム</b>。南・西が人間、北・東がアルゴリズム。</dd>
+      <dt>駒</dt><dd>各自 王・金2・銀2・飛・歩3。動きは通常の将棋と同じ（自分の前方へ進む）。</dd>
+      <dt>手番</dt><dd><b>南→西→北→東</b>。ただし<b>王手がかかった対局者に手番が移る</b>（複数なら指した人から時計回りで先の人）。</dd>
+      <dt>成り・持ち駒</dt><dd>奥3段で成れる（歩が最奥段へ進むときは必ず成る）。取った駒は自分の持ち駒（ペアで共有しない）。</dd>
+      <dt>禁じ手</dt><dd>王手放置・二歩（自分の歩のみ）・最奥段への歩打ち・味方の駒を取る。打ち歩詰め・千日手は可。</dd>
+      <dt>勝敗</dt><dd>誰か1人が詰んだら終局、詰んだ人の相手チームの勝ち。王手がなく合法手もないときはパス。</dd>
+      <dt>点数判定</dt><dd>25分で決着しなければ点数判定（歩1 銀5 金6 と・成銀6 飛10 竜12、持ち駒は成る前、王0）。同点は後手チーム。</dd>
+      <dt>持ち時間</dt><dd>人間 1局10分（切れたら1手5秒）、アルゴリズム 1手10秒。時間切れはパス。</dd>
+    </dl>
+  </section>
+  <footer class="foot">非公式の練習用サイトです ・ <a href="https://github.com/yuk1siro/confes2027-yonin-shogi" id="repoLink" target="_blank" rel="noopener">ソースコード</a></footer>
 </main>
 
 <!-- 対局画面 -->
@@ -78,25 +101,33 @@
       <div class="hand-slot top" id="slot-top"></div>
       <div class="hand-slot left" id="slot-left"></div>
       <div class="board-wrap">
-        <div class="labels-top" id="labelsTop"></div>
-        <div class="board" id="board"></div>
-        <div class="labels-right" id="labelsRight"></div>
+        <div class="labels-top" id="labelsTop" aria-hidden="true"></div>
+        <div class="board" id="board" role="grid" aria-label="盤面"></div>
+        <div class="hoshi" aria-hidden="true"><i></i><i></i><i></i><i></i></div>
+        <div class="labels-right" id="labelsRight" aria-hidden="true"></div>
         <div class="overlay" id="overlay" hidden></div>
       </div>
       <div class="hand-slot right" id="slot-right"></div>
       <div class="hand-slot bottom" id="slot-bottom"></div>
     </div>
+    <div class="turn-banner" id="turnBanner" aria-live="polite"></div>
   </div>
 
   <aside class="side">
-    <section class="panel" id="roomPanel">
+    <section class="panel head-panel" id="roomPanel">
       <div class="room-code" id="roomCodeBox" hidden>
-        <div>ルームコード <b id="roomCode"></b></div>
-        <button id="btnCopy" class="small">招待リンクをコピー</button>
+        <div class="code-label">ルームコード</div>
+        <div class="code-row">
+          <b id="roomCode"></b>
+          <button id="btnCopyCode" class="ghost small" title="コードをコピー">コピー</button>
+          <button id="btnCopy" class="small">招待リンク</button>
+        </div>
       </div>
       <div class="turn-info" id="turnInfo"></div>
-      <div class="scores" id="scores"></div>
-      <div class="game-clock" id="gameClock"></div>
+      <div class="meta-row">
+        <div class="scores" id="scores"></div>
+        <div class="game-clock" id="gameClock"></div>
+      </div>
     </section>
 
     <section class="panel">
@@ -105,10 +136,10 @@
       <div id="lobbyCtl" class="lobby-ctl"></div>
     </section>
 
-    <section class="panel ai-panel">
-      <h3>自分のAI（北・東の席用）</h3>
-      <p class="hint">アルゴリズム席（北・東）に座ると、手番が来たときにここで選んだ AI が自動で指します。対局中は操作できません（大会ルール）。</p>
-      <label class="line">AI の種類
+    <details class="panel ai-panel" id="aiPanel">
+      <summary><h3>自分のAI <small>北・東の席用</small></h3><span class="summary-val" id="aiSummary"></span></summary>
+      <p class="hint">アルゴリズム席（北・東）に座ると、手番が来たときにここで選んだ AI が自動で指します。対局中は変更できません（大会ルール）。</p>
+      <label class="line">種類
         <select id="aiType">
           <option value="builtin">内蔵ソルバー</option>
           <option value="http">自作AI（HTTP）</option>
@@ -122,11 +153,11 @@
         </select>
       </label>
       <div id="aiHttpRow">
-        <label class="line">URL <input id="aiUrl" placeholder="http://localhost:8787/move"></label>
+        <label class="line">URL <input id="aiUrl" placeholder="http://localhost:8787/move" spellcheck="false"></label>
         <div class="row gap"><button id="aiTest" class="small">接続テスト</button><span id="aiTestResult" class="hint"></span></div>
         <p class="hint">自作プログラムに局面を POST し、返ってきた指し手を指します。形式は <a href="https://github.com/yuk1siro/confes2027-yonin-shogi#自作aiをつなぐ" target="_blank" rel="noopener">README</a> を参照。</p>
       </div>
-    </section>
+    </details>
 
     <section class="panel">
       <div class="row between">
@@ -143,9 +174,10 @@
       <div id="aiInfo" class="ai-info"></div>
     </section>
 
-    <div class="row gap">
+    <div class="row gap side-actions">
       <button id="btnResign" class="danger small" hidden>投了</button>
-      <button id="btnLeave" class="small">ホームへ戻る</button>
+      <button id="btnSound" class="ghost small" aria-pressed="true">音 オン</button>
+      <button id="btnLeave" class="ghost small">ホームへ戻る</button>
     </div>
   </aside>
 </main>
@@ -158,7 +190,15 @@
   </div>
 </dialog>
 
-<div id="toast" class="toast" hidden></div>
-<script type="module" src="js/app.js?v=4"></script>
+<dialog id="confirmDialog" class="dialog">
+  <p id="confirmText"></p>
+  <div class="row gap end">
+    <button id="confirmNo" class="ghost">やめる</button>
+    <button id="confirmYes" class="primary">OK</button>
+  </div>
+</dialog>
+
+<div id="toast" class="toast" role="alert" hidden></div>
+<script type="module" src="js/app.js?v=5"></script>
 </body>
 </html>

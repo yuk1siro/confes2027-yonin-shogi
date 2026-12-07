@@ -202,6 +202,27 @@ export class Match {
     }
   }
 
+  /** ホストのページ再読込で対局を引き継ぐための保存用データ */
+  serialize() {
+    return {
+      config: this.config, allowAI: this.allowAI, seats: this.seats, phase: this.phase,
+      clients: [...this.clients.entries()], game: this.game ? this.game.toJSON() : null,
+      clock: this.clock, version: this.version,
+    };
+  }
+
+  static restore(d) {
+    const m = new Match({ allowAI: d.allowAI, config: d.config });
+    m.seats = d.seats.map((s) => ({ ...s }));
+    for (const [id, c] of d.clients || []) m.clients.set(id, { ...c, online: false });
+    m.phase = d.phase;
+    m.game = d.game ? Game.fromJSON(d.game) : null;
+    if (m.phase !== 'lobby' && !m.game) m.phase = 'lobby';
+    m.clock = d.clock;
+    m.version = (d.version || 0) + 1;
+    return m;
+  }
+
   snapshot() {
     return {
       v: this.version,

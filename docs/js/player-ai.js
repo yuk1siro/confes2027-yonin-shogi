@@ -53,12 +53,16 @@ export class AutoPlayer {
 
   _ensureWorker() {
     if (this.worker) return;
-    this.worker = new Worker(new URL('./ai-worker.js', import.meta.url), { type: 'module' });
+    this.worker = new Worker(new URL('./ai-worker.js?v=5', import.meta.url), { type: 'module' });
     this.worker.onmessage = (e) => this._resolve?.(e.data);
+    // ワーカーが落ちたら作り直し、その手はエラー扱いにする
+    this.worker.onerror = (e) => { console.warn('AI worker', e.message); this._killWorker(); this._resolve?.({ id: this.reqId, move: null, error: 'AI の内部エラー' }); };
   }
+  _killWorker() { try { this.worker?.terminate(); } catch {} this.worker = null; }
 
   /** @param snap スナップショット  @param engines Map<seat, {type:'builtin',thinkMs}|{type:'http',url}> */
   update(snap, engines) {
+    if (this.closed) return;
     this.lastArgs = [snap, engines];
     if (!snap || snap.phase !== 'playing' || !snap.game || snap.game.over) return;
     const seat = snap.game.pos.turn;
@@ -77,6 +81,7 @@ export class AutoPlayer {
       this.doneKey = key;
       const cur = this.lastArgs?.[0];
       // まだ同じ局面なら送る
+      if (this.closed) return;
       if (cur && cur.game && `${cur.clock?.startAt}:${cur.game.ply}` === key) this.send(msg);
       this.onInfo({ seat, ...info, ms: Date.now() - t0 });
       if (this.lastArgs) this.update(...this.lastArgs);
@@ -93,15 +98,21 @@ export class AutoPlayer {
       const id = ++this.reqId;
       const thinkMs = Math.max(100, Math.min(eng.thinkMs || 3000, limit - 800));
       this.onInfo({ seat, thinking: true, engine: 'builtin' });
+      // 応答が来なければ（ワーカーが固まった等）作り直してパス扱い
+      const watchdog = setTimeout(() => {
+        this._killWorker();
+        this._resolve?.({ id, move: null, error: '応答なし' });
+      }, thinkMs + 4000);
       this._resolve = (d) => {
         if (d.id !== id) return;
         this._resolve = null;
-        if (d.move !== null) finish({ t: 'move', seat, ply, move: d.move, passOnIllegal: true }, { engine: 'builtin', depth: d.depth, nodes: d.nodes });
-        else finish({ t: 'pass', seat, ply, reason: '合法手なし' }, { engine: 'builtin' });
+        clearTimeout(watchdog);
+        if (d.move != null) finish({ t: 'move', seat, ply, move: d.move, passOnIllegal: true }, { engine: 'builtin', depth: d.depth, nodes: d.nodes });
+        else finish({ t: 'pass', seat, ply, reason: d.error || '合法手なし' }, { engine: 'builtin', error: d.error });
       };
-      this.worker.postMessage({ id, pos: snap.game.pos, timeMs: thinkMs });
+      try { this.worker.postMessage({ id, pos: snap.game.pos, timeMs: thinkMs }); } catch (e) { this._resolve({ id, move: null, error: 'AI を起動できません' }); }
     }
   }
 
-  close() { this.worker?.terminate(); this.worker = null; this.lastArgs = null; }
+  close() { this._killWorker(); this._resolve = null; this.lastArgs = null; this.closed = true; }
 }

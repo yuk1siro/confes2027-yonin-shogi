@@ -1,23 +1,44 @@
 // 通信セッション
 //  - HostSession : このブラウザが対局を管理（ローカル対局 / オンラインルームのホスト）
-//  - GuestSession: PeerJS (WebRTC P2P) でホストに接続
+//  - GuestSession: PeerJS (WebRTC P2P) と MQTT 中継を併用してホストに接続
 //  - HttpSession : LAN サーバ (server/server.js) に HTTP で接続
-import { Match } from './match.js?v=4';
-import { AutoPlayer } from './player-ai.js';
+//
+// 切断対策
+//  - ホスト⇔参加者で 4 秒ごとに ping/pong。12 秒応答がなければ切断とみなし、全経路で再接続
+//  - ホストの時計はワーカー上のタイマーで回す（タブが裏に回ってもタイマーが間引かれない）
+//  - ホストがページを再読込しても、同じタブなら同じルームコード・同じ局面で再開できる
+import { Match } from './match.js?v=5';
+import { AutoPlayer } from './player-ai.js?v=5';
 
 const PEER_PREFIX = 'confes27-yonin-shogi-';
 const CODE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+const PING_MS = 4000;
+const LOST_MS = 12000;
+const HOST_SAVE_KEY = 'hostRoom';
 
+function rand(n) { return Math.random().toString(36).slice(2, 2 + n); }
 export function getClientId() {
   let id = sessionStorage.getItem('clientId');
-  if (!id) { id = 'c' + Math.random().toString(36).slice(2, 10); sessionStorage.setItem('clientId', id); }
+  if (!id) { id = 'c' + rand(8); sessionStorage.setItem('clientId', id); }
   return id;
+}
+/** なりすまし防止用の秘密鍵（clientId は他の参加者にも見えるため） */
+function getClientKey() {
+  let k = sessionStorage.getItem('clientKey');
+  if (!k) { k = rand(10) + rand(10); sessionStorage.setItem('clientKey', k); }
+  return k;
 }
 function newCode() {
   let s = '';
   for (let i = 0; i < 5; i++) s += CODE_CHARS[(Math.random() * CODE_CHARS.length) | 0];
   return s;
 }
+
+/** 保存されたホスト情報（このタブで作ったルーム） */
+export function savedHostRoom() {
+  try { return JSON.parse(sessionStorage.getItem(HOST_SAVE_KEY) || 'null'); } catch { return null; }
+}
+export function clearSavedHostRoom() { sessionStorage.removeItem(HOST_SAVE_KEY); }
 
 // P2P が通らない回線（モバイル回線・学校のネットワーク等）向けの中継（公開 MQTT ブローカー）
 const RELAY_TOPIC = 'confes27-yonin-shogi/v1/';
@@ -42,7 +63,7 @@ async function ensureLibs() {
 }
 
 const PEER_OPTS = {
-  debug: 1,
+  debug: 0,
   config: {
     iceServers: [
       { urls: 'stun:stun.l.google.com:19302' },
@@ -52,9 +73,27 @@ const PEER_OPTS = {
   },
 };
 
+/**
+ * 裏タブでも間引かれにくいタイマー（Worker 内の setInterval で駆動）。
+ * Worker が使えなければ通常の setInterval。
+ */
+function steadyInterval(fn, ms) {
+  try {
+    const src = `setInterval(() => postMessage(0), ${ms | 0});`;
+    const url = URL.createObjectURL(new Blob([src], { type: 'text/javascript' }));
+    const w = new Worker(url);
+    URL.revokeObjectURL(url);
+    w.onmessage = fn;
+    return () => w.terminate();
+  } catch {
+    const id = setInterval(fn, ms);
+    return () => clearInterval(id);
+  }
+}
+
 class BaseSession {
   constructor(handlers) {
-    this.h = handlers; // {onState(snap, offsetMs), onStatus(text, kind), onError(text), onAiInfo}
+    this.h = handlers; // {onState(snap, offsetMs), onStatus(text, kind, code), onError(text), onAiInfo, onConn(info)}
     this.clientId = getClientId();
     this.isHost = false;
     this.code = null;
@@ -63,27 +102,45 @@ class BaseSession {
 }
 
 export class HostSession extends BaseSession {
-  constructor(handlers, { online, name }) {
+  /**
+   * @param online オンラインルームなら true
+   * @param resume savedHostRoom() の内容（ページ再読込からの再開）
+   */
+  constructor(handlers, { online, name, resume = null }) {
     super(handlers);
     this.isHost = true;
     this.online = online;
     this.name = name;
-    this.match = new Match({ allowAI: true });
-    this.match.setClient(this.clientId, name);
     this.conns = new Map();
+    this.keys = new Map([[this.clientId, getClientKey()]]); // clientId -> 秘密鍵
     this._pending = false;
+    this.closed = false;
+    if (resume) {
+      this.match = Match.restore(resume.match);
+      this.code = resume.code || null;
+      for (const [k, v] of resume.keys || []) this.keys.set(k, v);
+      this.match.setClient(this.clientId, name, true);
+    } else {
+      this.match = new Match({ allowAI: true });
+      this.match.setClient(this.clientId, name);
+    }
     this.match.onChange(() => this._schedule());
-    this.timer = setInterval(() => this.match.tick(), 200);
+    this.stopTick = steadyInterval(() => this.match.tick(), 200);
     this._initAI();
-    // 既定: 南・西 = 自分(人間)、北・東 = AI（ローカル） / オンラインは南=自分、西=空席
-    const m = this.match;
-    m.handle(this.clientId, { t: 'sit', seat: 0, name }, true);
-    if (online) m.handle(this.clientId, { t: 'setSeat', seat: 1, kind: 'open' }, true);
-    else m.handle(this.clientId, { t: 'sit', seat: 1, name }, true);
-    m.handle(this.clientId, { t: 'setSeat', seat: 2, kind: 'ai' }, true);
-    m.handle(this.clientId, { t: 'setSeat', seat: 3, kind: 'ai' }, true);
+    if (!resume) {
+      // 既定: 南・西 = 自分(人間)、北・東 = AI（ローカル） / オンラインは南=自分、西=空席
+      const m = this.match;
+      m.handle(this.clientId, { t: 'sit', seat: 0, name }, true);
+      if (online) m.handle(this.clientId, { t: 'setSeat', seat: 1, kind: 'open' }, true);
+      else m.handle(this.clientId, { t: 'sit', seat: 1, name }, true);
+      m.handle(this.clientId, { t: 'setSeat', seat: 2, kind: 'ai' }, true);
+      m.handle(this.clientId, { t: 'setSeat', seat: 3, kind: 'ai' }, true);
+    }
     if (online) this._openOnline(); else this.h.onStatus('ローカル対局', 'ok');
+    this._schedule();
   }
+
+  get peerCount() { return this.conns.size; }
 
   send(msg) {
     const err = this.match.handle(this.clientId, msg, true);
@@ -91,80 +148,121 @@ export class HostSession extends BaseSession {
   }
 
   _schedule() {
-    if (this._pending) return;
+    if (this._pending || this.closed) return;
     this._pending = true;
     queueMicrotask(() => {
       this._pending = false;
+      if (this.closed) return;
       const snap = this.match.snapshot();
       this.h.onState(snap, 0);
-      for (const conn of this.conns.values()) if (conn.open) conn.send({ t: 'state', snap });
+      for (const conn of this.conns.values()) this._sendTo(conn, { t: 'state', snap });
       this._driveAI(snap);
+      this._save();
     });
+  }
+
+  _sendTo(conn, obj) {
+    try { if (conn.open) conn.send(obj); } catch (e) { console.warn('send', e); }
+  }
+
+  _save() {
+    clearTimeout(this.saveTimer);
+    this.saveTimer = setTimeout(() => {
+      if (this.closed) return;
+      try {
+        sessionStorage.setItem(HOST_SAVE_KEY, JSON.stringify({
+          online: this.online, code: this.code, savedAt: Date.now(),
+          keys: [...this.keys.entries()], match: this.match.serialize(),
+        }));
+      } catch { /* 容量超過などは無視 */ }
+    }, 150);
   }
 
   // ---- オンライン（P2P と中継を併用） ----
   _openOnline() {
-    this.code = newCode();
-    this.h.onStatus('ルームを作成中…', 'wait');
+    this.code ||= newCode();
+    this.h.onStatus('ルームを準備しています…', 'wait', this.code);
     this.channelsUp = new Set();
     ensureLibs().then(() => {
+      if (this.closed) return;
       if (typeof Peer === 'undefined' && typeof mqtt === 'undefined') { this.h.onStatus('通信ライブラリを読み込めませんでした（ネット接続を確認）', 'err'); return; }
-      this._openPeer();
+      this._openPeer(0);
       this._openRelays();
     });
-    // 中継経由の参加者は ping が途絶えたらオフライン扱い
+    // 一定時間 ping が届かない参加者はオフライン扱い。参加者にも定期的に pong を返す
     this.aliveTimer = setInterval(() => {
       const now = Date.now();
       for (const [cid, conn] of this.conns) {
-        if (conn.kind === 'relay' && now - conn.lastSeen > 15000) {
+        if (now - conn.lastSeen > LOST_MS + 3000) {
           this.conns.delete(cid);
+          if (conn.kind === 'p2p') try { conn.close(); } catch {}
           this.match.setClient(cid, undefined, false);
         }
       }
-    }, 5000);
+      // シグナリングサーバとの接続が落ちたままなら再接続
+      if (this.peer && !this.peer.destroyed && this.peer.disconnected) try { this.peer.reconnect(); } catch {}
+    }, 3000);
   }
 
   _channelUp(name, up) {
+    if (this.closed) return;
     if (up) this.channelsUp.add(name); else this.channelsUp.delete(name);
-    if (this.channelsUp.size) this.h.onStatus(`ルーム公開中（コード ${this.code}）`, 'ok', this.code);
-    else this.h.onStatus('通信サーバに接続できません。再接続中…', 'err');
+    if (this.channelsUp.size) this.h.onStatus('オンライン', 'ok', this.code);
+    else this.h.onStatus('通信サーバに再接続しています…', 'err', this.code);
   }
 
   /** 参加者からのメッセージ（経路に関係なく共通） */
-  _onClientData(conn, msg) {
-    if (!msg || typeof msg !== 'object') return;
-    if (msg.t === 'hello') conn.cid = String(msg.clientId || '').slice(0, 40);
+  _onClientData(conn, msg, key) {
+    if (this.closed || !msg || typeof msg !== 'object' || typeof msg.t !== 'string') return;
+    if (msg.t === 'hello') {
+      const cid = String(msg.clientId || '').slice(0, 40);
+      const k = String(msg.key || key || '');
+      if (!cid) return;
+      const known = this.keys.get(cid);
+      if (known && known !== k) { this._sendTo(conn, { t: 'error', msg: '別の参加者として接続しようとしました' }); return; }
+      if (!known) this.keys.set(cid, k);
+      conn.cid = cid;
+    }
     if (!conn.cid) return;
+    if (conn.kind === 'relay' && this.keys.get(conn.cid) !== key) return; // 中継は毎回鍵を確認
     conn.lastSeen = Date.now();
     const cur = this.conns.get(conn.cid);
     if (cur !== conn) {
-      if (cur && cur.kind === 'p2p' && conn.kind === 'p2p') cur.close();
+      if (cur && cur.kind === 'p2p' && conn.kind === 'p2p') try { cur.close(); } catch {}
       this.conns.set(conn.cid, conn);
-      if (msg.t !== 'hello') this.match.setClient(conn.cid, undefined, true);
-    }
+      if (msg.t !== 'hello') { this.match.setClient(conn.cid, undefined, true); this._sendTo(conn, { t: 'state', snap: this.match.snapshot() }); }
+    } else if (this.match.clients.get(conn.cid)?.online === false) this.match.setClient(conn.cid, undefined, true);
     if (msg.t === 'hello') {
       this.match.setClient(conn.cid, String(msg.name || 'ゲスト').slice(0, 20), true);
-      conn.send({ t: 'state', snap: this.match.snapshot() });
+      this._sendTo(conn, { t: 'state', snap: this.match.snapshot() });
       return;
     }
-    if (msg.t === 'ping') return;
+    if (msg.t === 'ping') { this._sendTo(conn, { t: 'pong', v: this.match.version }); return; }
+    if (msg.t === 'sync') { this._sendTo(conn, { t: 'state', snap: this.match.snapshot() }); return; }
     if (msg.name) msg.name = String(msg.name).slice(0, 20);
-    const err = this.match.handle(conn.cid, msg, false);
-    if (err) conn.send({ t: 'error', msg: err });
+    if (msg.engine) msg.engine = String(msg.engine).slice(0, 20);
+    let err;
+    try { err = this.match.handle(conn.cid, msg, false); } catch (e) { console.warn(e); err = '処理できない要求です'; }
+    if (err) this._sendTo(conn, { t: 'error', msg: err });
   }
 
-  _openPeer() {
-    if (typeof Peer === 'undefined') return;
+  _openPeer(attempt) {
+    if (typeof Peer === 'undefined' || this.closed) return;
     const peer = new Peer(PEER_PREFIX + this.code, PEER_OPTS);
     this.peer = peer;
     peer.on('open', () => this._channelUp('p2p', true));
-    peer.on('error', (e) => { if (e.type === 'unavailable-id') peer.destroy(); console.warn('peer', e.type); });
-    peer.on('disconnected', () => {
-      this._channelUp('p2p', false);
-      setTimeout(() => { if (!peer.destroyed) peer.reconnect(); }, 2000);
+    peer.on('error', (e) => {
+      console.warn('peer', e.type);
+      // 再読込直後は前の接続の ID が残っていることがある → 少し待って取り直す
+      if (e.type === 'unavailable-id' && attempt < 8) {
+        peer.destroy();
+        setTimeout(() => this._openPeer(attempt + 1), 2500);
+      }
     });
+    peer.on('disconnected', () => this._channelUp('p2p', false));
     peer.on('connection', (conn) => {
       conn.kind = 'p2p';
+      conn.lastSeen = Date.now();
       conn.on('data', (msg) => this._onClientData(conn, msg));
       conn.on('close', () => {
         if (conn.cid && this.conns.get(conn.cid) === conn) {
@@ -172,35 +270,36 @@ export class HostSession extends BaseSession {
           this.match.setClient(conn.cid, undefined, false);
         }
       });
+      conn.on('error', (e) => console.warn('conn', e));
     });
   }
 
   _openRelays() {
-    if (typeof mqtt === 'undefined') return;
+    if (typeof mqtt === 'undefined' || this.closed) return;
+    this.relayConns = new Map();
+    const base = RELAY_TOPIC + this.code;
     this.relays = RELAYS.map((r, i) => {
-      const client = mqtt.connect(r.url, { ...r.opts, clientId: 'h' + this.clientId + i + Math.random().toString(36).slice(2, 6), reconnectPeriod: 3000, connectTimeout: 8000 });
-      const base = RELAY_TOPIC + this.code;
+      const client = mqtt.connect(r.url, { ...r.opts, clientId: 'h' + this.clientId + i + rand(4), reconnectPeriod: 3000, connectTimeout: 8000, keepalive: 20 });
       client.on('connect', () => { client.subscribe(base + '/h', { qos: 1 }); this._channelUp('relay' + i, true); });
       client.on('close', () => this._channelUp('relay' + i, false));
       client.on('error', (e) => console.warn('relay', r.url, e.message));
       client.on('message', (topic, payload) => {
         let d;
         try { d = JSON.parse(payload.toString()); } catch { return; }
-        if (!d || !d.from || !d.msg) return;
+        if (!d || !d.from || !d.msg || typeof d.msg !== 'object') return;
         const cid = String(d.from).slice(0, 40);
         const key = 'relay' + i + ':' + cid;
-        this.relayConns ??= new Map();
         let conn = this.relayConns.get(key);
         if (!conn) {
           conn = {
-            kind: 'relay', open: true, cid,
-            send: (obj) => client.publish(base + '/c/' + cid, JSON.stringify(obj), { qos: 1 }),
+            kind: 'relay', open: true, cid: null, lastSeen: Date.now(),
+            send: (obj) => { if (client.connected) client.publish(base + '/c/' + cid, JSON.stringify(obj), { qos: 1 }); },
             close() {},
           };
           this.relayConns.set(key, conn);
         }
         if (d.msg.t === 'hello') d.msg.clientId = cid;
-        this._onClientData(conn, d.msg);
+        this._onClientData(conn, d.msg, String(d.key || ''));
       });
       return client;
     });
@@ -220,11 +319,15 @@ export class HostSession extends BaseSession {
     this.auto.update(snap, engines);
   }
 
-  close() {
-    clearInterval(this.timer);
+  close({ keepSaved = false } = {}) {
+    this.closed = true;
+    clearTimeout(this.saveTimer);
+    if (!keepSaved) clearSavedHostRoom();
+    this.stopTick?.();
     clearInterval(this.aliveTimer);
     this.auto?.close();
-    this.peer?.destroy();
+    for (const c of this.conns.values()) this._sendTo(c, { t: 'closed' });
+    try { this.peer?.destroy(); } catch {}
     this.relays?.forEach((c) => c.end(true));
   }
 }
@@ -234,37 +337,68 @@ export class GuestSession extends BaseSession {
     super(handlers);
     this.code = code.toUpperCase();
     this.name = name;
+    this.key = getClientKey();
     this.closed = false;
-    this.active = null; // 実際に使う経路 {kind, send}
+    this.active = null; // 実際に使う経路 {kind, send, hello}
     this.gotState = false;
-    this.h.onStatus(`ルーム ${this.code} に接続中…`, 'wait');
-    ensureLibs().then(() => { if (this.closed) return; this._startP2P(); this._startRelays(); });
+    this.lastRecv = 0;
+    this.everConnected = false;
+    this.h.onStatus(`ルーム ${this.code} に接続しています…`, 'wait');
+    ensureLibs().then(() => {
+      if (this.closed) return;
+      if (typeof Peer === 'undefined' && typeof mqtt === 'undefined') { this.h.onStatus('通信ライブラリを読み込めませんでした（ネット接続を確認）', 'err'); return; }
+      this._startP2P(); this._startRelays();
+    });
     this.notFoundTimer = setTimeout(() => {
-      if (!this.gotState && !this.closed) this.h.onStatus(`ルーム ${this.code} に接続できません（コードが正しいか、ホストがページを開いたままか確認してください）`, 'err');
+      if (!this.gotState && !this.closed) this.h.onStatus(`ルーム ${this.code} が見つかりません。コードと、ホストがページを開いたままか確認してください`, 'err');
     }, 15000);
-    this.pingTimer = setInterval(() => { if (this.active?.kind === 'relay') this.active.send({ t: 'ping' }); }, 5000);
+    this.pingTimer = setInterval(() => this._heartbeat(), PING_MS);
+    this.onVisible = () => { if (document.visibilityState === 'visible') this._heartbeat(true); };
+    document.addEventListener('visibilitychange', this.onVisible);
+    this.onOnline = () => this._heartbeat(true);
+    window.addEventListener('online', this.onOnline);
+  }
+
+  _heartbeat(force = false) {
+    if (this.closed) return;
+    if (this.active) {
+      if (Date.now() - this.lastRecv > LOST_MS) { this._lost(this.active, true); return; }
+      this.active.send({ t: force ? 'sync' : 'ping' });
+    } else {
+      for (const c of this.channels()) c.hello();
+    }
   }
 
   _onIncoming(ch, msg) {
-    if (this.closed || !msg) return;
+    if (this.closed || !msg || typeof msg !== 'object') return;
     if (!this.active) {
-      if (msg.t !== 'state') return;
+      if (msg.t !== 'state' || !validSnap(msg.snap)) return;
       this.active = ch;
       // 選ばれた経路でホストに知らせる（ホストはこの経路で返信するようになる）
       ch.send({ t: 'ping' });
-      this.h.onStatus(`ルーム ${this.code} に接続しました（${ch.kind === 'p2p' ? 'P2P' : '中継サーバ経由'}）`, 'ok', this.code);
+      const again = this.everConnected;
+      this.everConnected = true;
+      this.h.onStatus(again ? '再接続しました' : 'オンライン', 'ok', this.code);
+      this.h.onConn?.({ kind: ch.kind });
     }
     if (ch !== this.active) return;
-    if (msg.t === 'state') { this.gotState = true; this.h.onState(msg.snap, Date.now() - msg.snap.now); }
-    else if (msg.t === 'error') this.h.onError(msg.msg);
+    this.lastRecv = Date.now();
+    if (msg.t === 'state') {
+      if (!validSnap(msg.snap)) return;
+      this.gotState = true;
+      this.h.onState(msg.snap, Date.now() - msg.snap.now);
+    } else if (msg.t === 'error') this.h.onError(String(msg.msg || 'エラー').slice(0, 80));
+    else if (msg.t === 'pong' && this.lastV != null && msg.v !== this.lastV) ch.send({ t: 'sync' });
+    else if (msg.t === 'closed') { this.h.onStatus('ホストがルームを閉じました', 'err'); }
+    if (msg.t === 'state') this.lastV = msg.snap.v;
   }
 
-  _lost(ch) {
+  _lost(ch, timeout = false) {
     if (this.closed || this.active !== ch) return;
     this.active = null;
-    this.h.onStatus('ホストとの接続が切れました。再接続中…', 'err');
-    // 生きている経路で改めて hello
-    for (const c of this.channels()) if (c !== ch) c.hello();
+    this.h.onStatus(timeout ? 'ホストから応答がありません。再接続しています…' : 'ホストとの接続が切れました。再接続しています…', 'err');
+    // 生きている経路で改めて hello（P2P は張り直す）
+    for (const c of this.channels()) c.hello(true);
   }
 
   channels() { return [this.p2p, ...(this.relayChs || [])].filter(Boolean); }
@@ -274,32 +408,39 @@ export class GuestSession extends BaseSession {
     const peer = new Peer(PEER_OPTS);
     this.peer = peer;
     const ch = { kind: 'p2p', conn: null };
-    ch.send = (m) => { if (ch.conn?.open) ch.conn.send(m); };
-    ch.hello = () => {
-      if (this.closed || peer.destroyed) return;
+    ch.send = (m) => { try { if (ch.conn?.open) ch.conn.send(m); } catch (e) { console.warn(e); } };
+    ch.hello = (fresh = false) => {
+      if (this.closed || peer.destroyed || peer.disconnected || !peer.open) return;
+      if (ch.conn && !fresh && (ch.conn.open || Date.now() - ch.connAt < 8000)) {
+        if (ch.conn.open) ch.conn.send({ t: 'hello', clientId: this.clientId, key: this.key, name: this.name });
+        return;
+      }
+      try { ch.conn?.close(); } catch {}
       const conn = peer.connect(PEER_PREFIX + this.code, { reliable: true });
-      ch.conn = conn;
-      conn.on('open', () => conn.send({ t: 'hello', clientId: this.clientId, name: this.name }));
-      conn.on('data', (msg) => this._onIncoming(ch, msg));
-      conn.on('close', () => {
-        this._lost(ch);
-        setTimeout(() => { if (!this.closed && (!this.active || this.active === ch)) ch.hello(); }, 3000);
-      });
+      ch.conn = conn; ch.connAt = Date.now();
+      conn.on('open', () => conn.send({ t: 'hello', clientId: this.clientId, key: this.key, name: this.name }));
+      conn.on('data', (msg) => { if (ch.conn === conn) this._onIncoming(ch, msg); });
+      conn.on('close', () => { if (ch.conn === conn) { ch.conn = null; this._lost(ch); } });
+      conn.on('error', (e) => console.warn('conn', e));
     };
     this.p2p = ch;
-    peer.on('open', () => ch.hello());
-    peer.on('error', (e) => console.warn('peer', e.type));
-    peer.on('disconnected', () => { if (!this.closed) setTimeout(() => !peer.destroyed && peer.reconnect(), 2000); });
+    peer.on('open', () => { if (!this.active) ch.hello(); });
+    peer.on('error', (e) => {
+      console.warn('peer', e.type);
+      // ホストがまだ/もう P2P に居ない → 少し待って再試行（中継で繋がっていれば不要）
+      if (e.type === 'peer-unavailable') { ch.conn = null; setTimeout(() => { if (!this.active) ch.hello(); }, 4000); }
+    });
+    peer.on('disconnected', () => { if (!this.closed) setTimeout(() => { if (!peer.destroyed && peer.disconnected) try { peer.reconnect(); } catch {} }, 2000); });
   }
 
   _startRelays() {
     if (typeof mqtt === 'undefined') return;
     const base = RELAY_TOPIC + this.code;
     this.relayChs = RELAYS.map((r, i) => {
-      const client = mqtt.connect(r.url, { ...r.opts, clientId: 'g' + this.clientId + i + Math.random().toString(36).slice(2, 6), reconnectPeriod: 3000, connectTimeout: 8000 });
+      const client = mqtt.connect(r.url, { ...r.opts, clientId: 'g' + this.clientId + i + rand(4), reconnectPeriod: 3000, connectTimeout: 8000, keepalive: 20 });
       const ch = { kind: 'relay', client };
-      ch.send = (m) => client.publish(base + '/h', JSON.stringify({ from: this.clientId, msg: m }), { qos: 1 });
-      ch.hello = () => { if (client.connected) ch.send({ t: 'hello', clientId: this.clientId, name: this.name }); };
+      ch.send = (m) => { if (client.connected) client.publish(base + '/h', JSON.stringify({ from: this.clientId, key: this.key, msg: m }), { qos: 1 }); };
+      ch.hello = () => ch.send({ t: 'hello', clientId: this.clientId, key: this.key, name: this.name });
       client.on('connect', () => {
         client.subscribe(base + '/c/' + this.clientId, { qos: 1 }, () => {
           if (!this.active || this.active === ch) ch.hello();
@@ -318,14 +459,23 @@ export class GuestSession extends BaseSession {
 
   send(msg) {
     if (this.active) this.active.send({ ...msg, name: msg.name ?? this.name });
-    else this.h.onError('未接続です');
+    else this.h.onError('接続が切れています。再接続を待ってください');
   }
   close() {
     this.closed = true;
     clearTimeout(this.notFoundTimer); clearInterval(this.pingTimer);
-    this.peer?.destroy();
+    document.removeEventListener('visibilitychange', this.onVisible);
+    window.removeEventListener('online', this.onOnline);
+    try { this.peer?.destroy(); } catch {}
     this.relayChs?.forEach((c) => c.client.end(true));
   }
+}
+
+/** 受信したスナップショットの最低限の形チェック（壊れた／偽のデータで落ちないように） */
+function validSnap(s) {
+  return !!s && typeof s === 'object' && Array.isArray(s.seats) && s.seats.length === 4
+    && typeof s.phase === 'string' && typeof s.now === 'number' && s.config && typeof s.config === 'object'
+    && (s.game == null || (s.game.pos && Array.isArray(s.game.pos.board) && s.game.pos.board.length === 81 && Array.isArray(s.game.pos.hands)));
 }
 
 export class HttpSession extends BaseSession {
@@ -335,17 +485,26 @@ export class HttpSession extends BaseSession {
     this.name = name;
     this.isHost = true; // LAN サーバでは全員が管理操作可能
     this.lastV = -1;
+    this.failures = 0;
+    this.inFlight = false;
     this.post({ t: 'hello', name });
-    this.h.onStatus('LAN サーバに接続', 'ok');
+    this.h.onStatus('LAN サーバ', 'ok');
     this.timer = setInterval(() => this.poll(), 400);
     this.poll();
   }
   async poll() {
+    if (this.inFlight) return;
+    this.inFlight = true;
+    const ac = new AbortController();
+    const to = setTimeout(() => ac.abort(), 4000);
     try {
-      const r = await fetch(this.base + '/api/state?clientId=' + this.clientId, { cache: 'no-store' });
+      const r = await fetch(this.base + '/api/state?clientId=' + encodeURIComponent(this.clientId), { cache: 'no-store', signal: ac.signal });
       const snap = await r.json();
+      if (this.failures) { this.failures = 0; this.h.onStatus('LAN サーバ', 'ok'); }
       if (snap.v !== this.lastV) { this.lastV = snap.v; this.h.onState(snap, Date.now() - snap.now); }
-    } catch { this.h.onStatus('LAN サーバに接続できません', 'err'); }
+    } catch {
+      if (++this.failures === 3) this.h.onStatus('LAN サーバに接続できません。再試行しています…', 'err');
+    } finally { clearTimeout(to); this.inFlight = false; }
   }
   async post(msg) {
     try {
@@ -355,6 +514,7 @@ export class HttpSession extends BaseSession {
       });
       const j = await r.json();
       if (j.error) this.h.onError(j.error);
+      this.inFlight = false;
       this.poll();
     } catch { this.h.onError('送信に失敗しました'); }
   }
