@@ -7,7 +7,7 @@
 <meta name="description" content="中国地区高専コンピュータフェスティバル2027 競技部門「四人将棋（ダブルス）」の練習用オンライン対戦サイト">
 <meta name="theme-color" content="#f5f2eb" media="(prefers-color-scheme: light)">
 <meta name="theme-color" content="#171614" media="(prefers-color-scheme: dark)">
-<link rel="stylesheet" href="css/style.css?v=6">
+<link rel="stylesheet" href="css/style.css?v=7">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpath d='M16 2 26 7 29 30H3L6 7Z' fill='%23ecd9b0' stroke='%23332a1d' stroke-width='1.6'/%3E%3Ctext x='16' y='24' font-size='13' text-anchor='middle' fill='%231f1d1a' font-family='serif' font-weight='700'%3E王%3C/text%3E%3C/svg%3E">
 <script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js" defer></script>
 <script src="https://unpkg.com/mqtt@5.10.1/dist/mqtt.min.js" defer></script>
@@ -41,7 +41,18 @@
     <label class="name-field">
       <span>あなたの名前</span>
       <input id="nameInput" maxlength="20" placeholder="ゲスト" autocomplete="nickname">
+      <span class="name-preview" id="namePreview" aria-label="表示のされ方"></span>
     </label>
+    <div class="name-style">
+      <div class="style-row">
+        <span class="style-label" id="colorLabel">名前の色</span>
+        <div class="swatches" id="colorPicker" role="group" aria-labelledby="colorLabel"></div>
+      </div>
+      <div class="style-row">
+        <span class="style-label" id="iconLabel">アイコン</span>
+        <div class="icons" id="iconPicker" role="group" aria-labelledby="iconLabel"></div>
+      </div>
+    </div>
 
     <ol class="modes">
       <li class="mode">
@@ -136,6 +147,11 @@
       <div id="lobbyCtl" class="lobby-ctl"></div>
     </section>
 
+    <section class="panel" id="peoplePanel" hidden>
+      <h3>参加者 <small id="peopleCount"></small></h3>
+      <ul id="people" class="people"></ul>
+    </section>
+
     <details class="panel ai-panel" id="aiPanel">
       <summary><h3>自分のAI <small>北・東の席用</small></h3><span class="summary-val" id="aiSummary"></span></summary>
       <p class="hint">アルゴリズム席（北・東）に座ると、手番が来たときにここで選んだ AI が自動で指します。対局中は変更できません（大会ルール）。</p>
@@ -199,6 +215,6 @@
 </dialog>
 
 <div id="toast" class="toast" role="alert" hidden></div>
-<script type="module" src="js/app.js?v=6"></script>
+<script type="module" src="js/app.js?v=7"></script>
 </body>
 </html>

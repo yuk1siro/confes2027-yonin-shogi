@@ -7,8 +7,11 @@
 //  - ホスト⇔参加者で 4 秒ごとに ping/pong。12 秒応答がなければ切断とみなし、全経路で再接続
 //  - ホストの時計はワーカー上のタイマーで回す（タブが裏に回ってもタイマーが間引かれない）
 //  - ホストがページを再読込しても、同じタブなら同じルームコード・同じ局面で再開できる
-import { Match } from './match.js?v=6';
-import { AutoPlayer } from './player-ai.js?v=6';
+import { Match, cleanColor, cleanIcon } from './match.js?v=7';
+import { AutoPlayer } from './player-ai.js?v=7';
+
+/** 自分の名前の色・アイコン {color, icon}（未設定は ''） */
+const cleanProfile = (p) => ({ color: cleanColor(p?.color), icon: cleanIcon(p?.icon) });
 
 const PEER_PREFIX = 'confes27-yonin-shogi-';
 const CODE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
@@ -106,8 +109,9 @@ export class HostSession extends BaseSession {
    * @param online オンラインルームなら true
    * @param resume savedHostRoom() の内容（ページ再読込からの再開）
    */
-  constructor(handlers, { online, name, resume = null }) {
+  constructor(handlers, { online, name, profile = null, resume = null }) {
     super(handlers);
+    this.profile = cleanProfile(profile);
     this.isHost = true;
     this.online = online;
     this.name = name;
@@ -119,10 +123,10 @@ export class HostSession extends BaseSession {
       this.match = Match.restore(resume.match);
       this.code = resume.code || null;
       for (const [k, v] of resume.keys || []) this.keys.set(k, v);
-      this.match.setClient(this.clientId, name, true);
+      this.match.setClient(this.clientId, name, true, this.profile);
     } else {
       this.match = new Match({ allowAI: true });
-      this.match.setClient(this.clientId, name);
+      this.match.setClient(this.clientId, name, true, this.profile);
     }
     this.match.onChange(() => this._schedule());
     this.stopTick = steadyInterval(() => this.match.tick(), 200);
@@ -130,9 +134,9 @@ export class HostSession extends BaseSession {
     if (!resume) {
       // 既定: 南・西 = 自分(人間)、北・東 = AI（ローカル） / オンラインは南=自分、西=空席
       const m = this.match;
-      m.handle(this.clientId, { t: 'sit', seat: 0, name }, true);
+      m.handle(this.clientId, { t: 'sit', seat: 0, name, ...this.profile }, true);
       if (online) m.handle(this.clientId, { t: 'setSeat', seat: 1, kind: 'open' }, true);
-      else m.handle(this.clientId, { t: 'sit', seat: 1, name }, true);
+      else m.handle(this.clientId, { t: 'sit', seat: 1, name, ...this.profile }, true);
       m.handle(this.clientId, { t: 'setSeat', seat: 2, kind: 'ai' }, true);
       m.handle(this.clientId, { t: 'setSeat', seat: 3, kind: 'ai' }, true);
     }
@@ -233,7 +237,8 @@ export class HostSession extends BaseSession {
       if (msg.t !== 'hello') { this.match.setClient(conn.cid, undefined, true); this._sendTo(conn, { t: 'state', snap: this.match.snapshot() }); }
     } else if (this.match.clients.get(conn.cid)?.online === false) this.match.setClient(conn.cid, undefined, true);
     if (msg.t === 'hello') {
-      this.match.setClient(conn.cid, String(msg.name || 'ゲスト').slice(0, 20), true);
+      // color / icon を送らない古いクライアントは null（既定の色・アイコンなし）。値の検証は Match 側
+      this.match.setClient(conn.cid, String(msg.name || 'ゲスト').slice(0, 20), true, (msg.color !== undefined || msg.icon !== undefined) ? { color: msg.color, icon: msg.icon } : null);
       this._sendTo(conn, { t: 'state', snap: this.match.snapshot() });
       return;
     }
@@ -333,10 +338,11 @@ export class HostSession extends BaseSession {
 }
 
 export class GuestSession extends BaseSession {
-  constructor(handlers, { code, name }) {
+  constructor(handlers, { code, name, profile = null }) {
     super(handlers);
     this.code = code.toUpperCase();
     this.name = name;
+    this.profile = cleanProfile(profile);
     this.key = getClientKey();
     this.closed = false;
     this.active = null; // 実際に使う経路 {kind, send, hello}
@@ -412,13 +418,13 @@ export class GuestSession extends BaseSession {
     ch.hello = (fresh = false) => {
       if (this.closed || peer.destroyed || peer.disconnected || !peer.open) return;
       if (ch.conn && !fresh && (ch.conn.open || Date.now() - ch.connAt < 8000)) {
-        if (ch.conn.open) ch.conn.send({ t: 'hello', clientId: this.clientId, key: this.key, name: this.name });
+        if (ch.conn.open) ch.conn.send({ t: 'hello', clientId: this.clientId, key: this.key, name: this.name, ...this.profile });
         return;
       }
       try { ch.conn?.close(); } catch {}
       const conn = peer.connect(PEER_PREFIX + this.code, { reliable: true });
       ch.conn = conn; ch.connAt = Date.now();
-      conn.on('open', () => conn.send({ t: 'hello', clientId: this.clientId, key: this.key, name: this.name }));
+      conn.on('open', () => conn.send({ t: 'hello', clientId: this.clientId, key: this.key, name: this.name, ...this.profile }));
       conn.on('data', (msg) => { if (ch.conn === conn) this._onIncoming(ch, msg); });
       conn.on('close', () => { if (ch.conn === conn) { ch.conn = null; this._lost(ch); } });
       conn.on('error', (e) => console.warn('conn', e));
@@ -440,7 +446,7 @@ export class GuestSession extends BaseSession {
       const client = mqtt.connect(r.url, { ...r.opts, clientId: 'g' + this.clientId + i + rand(4), reconnectPeriod: 3000, connectTimeout: 8000, keepalive: 20 });
       const ch = { kind: 'relay', client };
       ch.send = (m) => { if (client.connected) client.publish(base + '/h', JSON.stringify({ from: this.clientId, key: this.key, msg: m }), { qos: 1 }); };
-      ch.hello = () => ch.send({ t: 'hello', clientId: this.clientId, key: this.key, name: this.name });
+      ch.hello = () => ch.send({ t: 'hello', clientId: this.clientId, key: this.key, name: this.name, ...this.profile });
       client.on('connect', () => {
         client.subscribe(base + '/c/' + this.clientId, { qos: 1 }, () => {
           if (!this.active || this.active === ch) ch.hello();
@@ -458,7 +464,7 @@ export class GuestSession extends BaseSession {
   }
 
   send(msg) {
-    if (this.active) this.active.send({ ...msg, name: msg.name ?? this.name });
+    if (this.active) this.active.send({ ...this.profile, ...msg, name: msg.name ?? this.name });
     else this.h.onError('接続が切れています。再接続を待ってください');
   }
   close() {
@@ -479,10 +485,11 @@ function validSnap(s) {
 }
 
 export class HttpSession extends BaseSession {
-  constructor(handlers, { base = '', name }) {
+  constructor(handlers, { base = '', name, profile = null }) {
     super(handlers);
     this.base = base;
     this.name = name;
+    this.profile = cleanProfile(profile);
     this.isHost = true; // LAN サーバでは全員が管理操作可能
     this.lastV = -1;
     this.failures = 0;
@@ -510,7 +517,7 @@ export class HttpSession extends BaseSession {
     try {
       const r = await fetch(this.base + '/api/cmd', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ clientId: this.clientId, msg: { ...msg, name: msg.name ?? this.name } }),
+        body: JSON.stringify({ clientId: this.clientId, msg: { ...this.profile, ...msg, name: msg.name ?? this.name } }),
       });
       const j = await r.json();
       if (j.error) this.h.onError(j.error);

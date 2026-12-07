@@ -3,8 +3,9 @@ import {
   Position, SEAT_NAMES, TEAM_NAMES, PIECE_NAMES, HAND_TYPES, rot, team,
   mFrom, mTo, mPromo, mDrop, isDrop, sqFile, KING,
 } from './engine.js';
-import { HostSession, GuestSession, HttpSession, savedHostRoom, clearSavedHostRoom } from './net.js?v=6';
-import { AutoPlayer, buildRequest, callHttpAI } from './player-ai.js?v=6';
+import { HostSession, GuestSession, HttpSession, savedHostRoom, clearSavedHostRoom } from './net.js?v=7';
+import { AutoPlayer, buildRequest, callHttpAI } from './player-ai.js?v=7';
+import { NAME_COLORS, NAME_ICONS, cleanColor, cleanIcon } from './match.js?v=7';
 
 const $ = (id) => document.getElementById(id);
 const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
@@ -51,6 +52,72 @@ const playerName = () => {
   return n;
 };
 
+// ---------- 名前の色・アイコン ----------
+const style = (() => { const j = readJSON('playerStyle'); return { color: cleanColor(j.color), icon: cleanIcon(j.icon) }; })();
+const playerProfile = () => ({ color: style.color, icon: style.icon });
+const COLOR_NAMES = ['赤', '橙', '黄', '緑', '青緑', '青', '藍', '紫', '桃', '茶'];
+
+/**
+ * 色・アイコン付きの名前。値は他の参加者から届くので、ここでも検証してから
+ * textContent と CSS 変数だけで表示する（HTML として解釈させない）
+ */
+function nameEl(name, color, icon, tag = 'span') {
+  const w = el(tag, 'pname');
+  const ic = cleanIcon(icon), c = cleanColor(color);
+  if (ic) w.appendChild(el('span', 'picon', ic));
+  const t = el('span', 'ptext', String(name ?? ''));
+  if (c) { t.classList.add('colored'); t.style.setProperty('--nc', c); }
+  w.appendChild(t);
+  return w;
+}
+
+function setupStylePicker() {
+  const cp = $('colorPicker'), ip = $('iconPicker');
+  const save = () => { localStorage.setItem('playerStyle', JSON.stringify(style)); sync(); };
+  const colorBtns = [];
+  const mkColor = (c, label) => {
+    const b = el('button', 'swatch' + (c ? '' : ' none'));
+    b.type = 'button'; b.title = label; b.setAttribute('aria-label', label);
+    if (c) b.style.setProperty('--sw', c);
+    b.onclick = () => { style.color = c; save(); };
+    b.dataset.color = c;
+    colorBtns.push(b); cp.appendChild(b);
+  };
+  mkColor('', '既定の色');
+  NAME_COLORS.forEach((c, i) => mkColor(c, COLOR_NAMES[i] || c));
+  // パレット以外の色（#rrggbb）
+  const custom = el('label', 'swatch custom');
+  custom.title = 'ほかの色を選ぶ';
+  const ci = el('input'); ci.type = 'color'; ci.setAttribute('aria-label', 'ほかの色を選ぶ');
+  ci.oninput = () => { style.color = cleanColor(ci.value); save(); };
+  custom.appendChild(ci); cp.appendChild(custom);
+
+  const iconBtns = [];
+  const mkIcon = (ic) => {
+    const b = el('button', 'icon-btn', ic || 'なし');
+    b.type = 'button'; b.dataset.icon = ic;
+    if (!ic) b.classList.add('none');
+    b.setAttribute('aria-label', ic ? 'アイコン ' + ic : 'アイコンなし');
+    b.onclick = () => { style.icon = ic; save(); };
+    iconBtns.push(b); ip.appendChild(b);
+  };
+  mkIcon('');
+  NAME_ICONS.forEach(mkIcon);
+
+  function sync() {
+    const inPalette = !style.color || NAME_COLORS.includes(style.color);
+    for (const b of colorBtns) b.setAttribute('aria-pressed', String(b.dataset.color === style.color));
+    custom.classList.toggle('on', !inPalette);
+    custom.style.setProperty('--sw', inPalette ? 'transparent' : style.color);
+    ci.value = style.color || '#888888';
+    for (const b of iconBtns) b.setAttribute('aria-pressed', String(b.dataset.icon === style.icon));
+    $('namePreview').replaceChildren(nameEl(nameInput.value.trim() || 'ゲスト', style.color, style.icon));
+  }
+  nameInput.addEventListener('input', sync);
+  sync();
+}
+setupStylePicker();
+
 const handlers = {
   onState(s, off) { if (!session) return; snap = s; offset = off; onSnapshot(); },
   onStatus(text, kind, code) {
@@ -62,16 +129,16 @@ const handlers = {
   onAiInfo(i) { aiInfo[i.seat] = i; renderAiInfo(); },
 };
 
-$('btnHost').onclick = () => enterRoom(new HostSession(handlers, { online: true, name: playerName() }));
-$('btnLocal').onclick = () => enterRoom(new HostSession(handlers, { online: false, name: playerName() }));
+$('btnHost').onclick = () => enterRoom(new HostSession(handlers, { online: true, name: playerName(), profile: playerProfile() }));
+$('btnLocal').onclick = () => enterRoom(new HostSession(handlers, { online: false, name: playerName(), profile: playerProfile() }));
 $('joinForm').addEventListener('submit', (e) => {
   e.preventDefault();
   const code = parseCode($('codeInput').value);
   if (!code) { toast('5文字のルームコード（または招待リンク）を入力してください'); $('codeInput').focus(); return; }
   $('codeInput').value = code;
-  enterRoom(new GuestSession(handlers, { code, name: playerName() }));
+  enterRoom(new GuestSession(handlers, { code, name: playerName(), profile: playerProfile() }));
 });
-$('btnLan').onclick = () => enterRoom(new HttpSession(handlers, { base: '', name: playerName() }));
+$('btnLan').onclick = () => enterRoom(new HttpSession(handlers, { base: '', name: playerName(), profile: playerProfile() }));
 
 /** コード or 招待リンクからルームコードを取り出す */
 function parseCode(text) {
@@ -107,7 +174,7 @@ if (urlCode && saved?.online && saved.code === urlCode) {
 }
 }
 function resumeHost(data) {
-  enterRoom(new HostSession(handlers, { online: !!data.online, name: playerName(), resume: data }));
+  enterRoom(new HostSession(handlers, { online: !!data.online, name: playerName(), profile: playerProfile(), resume: data }));
   toast('対局を再開しました');
 }
 
@@ -300,6 +367,15 @@ function occupantText(s, seat) {
   if (s.kind === 'open') return '空席';
   return (seat >= 2 ? `${s.name}のAI` : s.name);
 }
+/** 座っている人の表示（人間の席なら色・アイコン付きの名前） */
+function occupantNodes(s, seat, aiLabel = '内蔵AI') {
+  if (!s) return [];
+  if (s.kind === 'ai') return [aiLabel];
+  if (s.kind === 'open') return ['空席'];
+  const nodes = [nameEl(s.name, s.color, s.icon)];
+  if (seat >= 2) nodes.push('のAI');
+  return nodes;
+}
 
 function renderHands(v) {
   const turn = snap?.phase === 'playing' ? pos.turn : -1;
@@ -314,7 +390,7 @@ function renderHands(v) {
     who.append(nm, el('i', 'team-chip t' + team(seat)), document.createTextNode(TEAM_NAMES[team(seat)]));
     const occ = el('span', 'occ');
     if (s && s.kind === 'human' && s.online !== null) occ.appendChild(el('i', `dot ${s.online ? 'on' : 'off'}`));
-    occ.append(occupantText(s, seat) + (s && s.owner === session.clientId ? '（あなた）' : ''));
+    occ.append(...occupantNodes(s, seat), s && s.owner === session.clientId ? '（あなた）' : '');
     occ.title = occ.textContent;
     who.appendChild(occ);
     h.appendChild(who);
@@ -359,10 +435,10 @@ function renderSide() {
     if (canAct()) { sub += ' ― あなたの番です'; bannerText = sel ? '移動先を選んでください' + (matchMedia('(hover: hover)').matches ? '（Esc で取り消し）' : '') : 'あなたの番です。動かす駒を選んでください'; banner.classList.add('mine'); }
     else if (pendingPly === g.ply) bannerText = '送信中…';
     else if (s.kind === 'ai' || (t >= 2 && s.kind === 'human')) { sub += ' ― AI 思考中…'; bannerText = `${SEAT_NAMES[t]}のAIが考えています`; }
-    else bannerText = `${s.name || SEAT_NAMES[t]}さんの手番です`;
+    else bannerText = [nameEl(s.name || SEAT_NAMES[t], s.color, s.icon), 'さんの手番です'];
     ti.appendChild(el('span', 'sub', sub));
   }
-  banner.textContent = bannerText;
+  if (Array.isArray(bannerText)) banner.replaceChildren(...bannerText); else banner.textContent = bannerText;
   // ロビーでは盤のすぐ下に開始ボタン（サイドパネルまでスクロールしなくて済むように）
   if (snap && snap.phase === 'lobby' && session.isHost) {
     const open = snap.seats.filter((s) => s.kind === 'open').length;
@@ -396,7 +472,7 @@ function renderSide() {
     const mid = el('div', 'occ');
     if (s) {
       if (s.kind === 'human' && s.online !== null) mid.appendChild(el('i', `dot ${s.online ? 'on' : 'off'}`));
-      mid.append(s.kind === 'ai' ? '内蔵AI（ホストが実行）' : s.kind === 'open' ? '空席' : (i >= 2 ? `${s.name}のAI` + (s.engine ? `（${s.engine}）` : '') : s.name));
+      mid.append(...occupantNodes(s, i, '内蔵AI（ホストが実行）'), s.kind === 'human' && i >= 2 && s.engine ? `（${s.engine}）` : '');
       if (s.owner === session.clientId) mid.appendChild(el('span', 'you', 'あなた'));
       mid.title = mid.textContent;
     }
@@ -408,18 +484,18 @@ function renderSide() {
         selEl.setAttribute('aria-label', `${SEAT_NAMES[i]}の席`);
         const opts = [['open', '空席'], ['me', i >= 2 ? '自分のAI' : '自分']];
         if (snap.allowAI) opts.push(['ai', '内蔵AI']);
-        if (s.kind === 'human' && s.owner !== session.clientId) opts.push(['other', s.name]);
+        if (s.kind === 'human' && s.owner !== session.clientId) opts.push(['other', (cleanIcon(s.icon) ? cleanIcon(s.icon) + ' ' : '') + s.name]);
         for (const [val, label] of opts) { const o = el('option', '', label); o.value = val; selEl.appendChild(o); }
         selEl.value = s.kind === 'human' ? (s.owner === session.clientId ? 'me' : 'other') : s.kind;
         selEl.onchange = () => {
           const val = selEl.value;
-          if (val === 'me') session.send({ t: 'setSeat', seat: i, kind: 'human', owner: session.clientId, name: playerName(), engine: i >= 2 ? ENGINE_LABEL[aiCfg.type] : '' });
+          if (val === 'me') session.send({ t: 'setSeat', seat: i, kind: 'human', owner: session.clientId, name: playerName(), ...playerProfile(), engine: i >= 2 ? ENGINE_LABEL[aiCfg.type] : '' });
           else if (val === 'ai' || val === 'open') session.send({ t: 'setSeat', seat: i, kind: val });
         };
         ctl.appendChild(selEl);
       } else if (s.kind === 'open') {
         const bt = el('button', 'small primary', i >= 2 ? '自分のAIで座る' : '座る');
-        bt.onclick = () => session.send({ t: 'sit', seat: i, name: playerName(), engine: i >= 2 ? ENGINE_LABEL[aiCfg.type] : '' });
+        bt.onclick = () => session.send({ t: 'sit', seat: i, name: playerName(), ...playerProfile(), engine: i >= 2 ? ENGINE_LABEL[aiCfg.type] : '' });
         ctl.appendChild(bt);
       } else if (s.owner === session.clientId) {
         const bt = el('button', 'small ghost', '立つ');
@@ -430,6 +506,8 @@ function renderSide() {
     row.appendChild(ctl);
     seatsEl.appendChild(row);
   }
+
+  renderPeople();
 
   // ロビー操作
   const lc = $('lobbyCtl');
@@ -496,6 +574,27 @@ function renderSide() {
   for (const id of ['aiType', 'aiThink', 'aiUrl', 'aiTest']) $(id).disabled = locked;
 }
 
+/** 参加者（観戦者を含む）の一覧 */
+function renderPeople() {
+  const list = Array.isArray(snap?.clients) ? snap.clients.filter((c) => c && typeof c === 'object') : [];
+  // ローカル対局（自分ひとり）では出さない
+  $('peoplePanel').hidden = !snap || (list.length <= 1 && !(session instanceof HttpSession) && !(session?.online));
+  const ul = $('people');
+  ul.replaceChildren();
+  let online = 0;
+  for (const c of list) {
+    if (c.online) online++;
+    const seats = snap.seats.map((s, i) => (s.kind === 'human' && s.owner === c.id ? i : -1)).filter((i) => i >= 0);
+    const li = el('li', c.online ? '' : 'offline');
+    li.appendChild(el('i', `dot ${c.online ? 'on' : 'off'}`));
+    li.appendChild(nameEl(c.name || 'ゲスト', c.color, c.icon));
+    if (c.id === session.clientId) li.appendChild(el('span', 'you', 'あなた'));
+    li.appendChild(el('span', 'role', seats.length ? seats.map((i) => SEAT_NAMES[i]).join('・') : '観戦'));
+    ul.appendChild(li);
+  }
+  $('peopleCount').textContent = list.length ? `${online}/${list.length}人` : '';
+}
+
 function renderOverlay() {
   const ov = $('overlay');
   const g = snap?.game;
@@ -551,7 +650,7 @@ function setupAiPanel() {
     aiCfg.type = type.value; aiCfg.thinkMs = Number(think.value); aiCfg.url = url.value.trim();
     saveAiCfg(); sync();
     // 着席中のアルゴリズム席の表示を更新
-    if (session && snap?.phase !== 'playing') for (const seat of mySeats()) if (seat >= 2) session.send({ t: 'sit', seat, name: playerName(), engine: ENGINE_LABEL[aiCfg.type] });
+    if (session && snap?.phase !== 'playing') for (const seat of mySeats()) if (seat >= 2) session.send({ t: 'sit', seat, name: playerName(), ...playerProfile(), engine: ENGINE_LABEL[aiCfg.type] });
     if (snap) onSnapshot(); else render();
   };
   type.onchange = changed; think.onchange = changed; url.onchange = changed;
