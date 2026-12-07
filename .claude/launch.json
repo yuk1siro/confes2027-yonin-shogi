@@ -6,6 +6,12 @@
       "runtimeExecutable": "node",
       "runtimeArgs": ["server/server.js", "--port", "8080"],
       "port": 8080
+    },
+    {
+      "name": "myai",
+      "runtimeExecutable": "node",
+      "runtimeArgs": ["myai/server.js", "--port", "8787", "--time", "8000"],
+      "port": 8787
     }
   ]
 }
