@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>四人将棋ダブルス オンライン対戦</title>
 <meta name="description" content="中国地区高専コンピュータフェスティバル2027 競技部門「四人将棋（ダブルス）」の練習用オンライン対戦サイト">
-<link rel="stylesheet" href="css/style.css?v=3">
+<link rel="stylesheet" href="css/style.css?v=4">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpath d='M16 2 26 7 29 30H3L6 7Z' fill='%23e8c98a' stroke='%23553' stroke-width='2'/%3E%3Ctext x='16' y='24' font-size='14' text-anchor='middle' fill='%23222'%3E王%3C/text%3E%3C/svg%3E">
 <script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
 <script src="https://unpkg.com/mqtt@5.10.1/dist/mqtt.min.js"></script>
@@ -105,6 +105,29 @@
       <div id="lobbyCtl" class="lobby-ctl"></div>
     </section>
 
+    <section class="panel ai-panel">
+      <h3>自分のAI（北・東の席用）</h3>
+      <p class="hint">アルゴリズム席（北・東）に座ると、手番が来たときにここで選んだ AI が自動で指します。対局中は操作できません（大会ルール）。</p>
+      <label class="line">AI の種類
+        <select id="aiType">
+          <option value="builtin">内蔵ソルバー</option>
+          <option value="http">自作AI（HTTP）</option>
+          <option value="manual">手動で指す（練習用）</option>
+        </select>
+      </label>
+      <label class="line" id="aiThinkRow">思考時間
+        <select id="aiThink">
+          <option value="500">0.5秒</option><option value="1500">1.5秒</option><option value="3000">3秒</option>
+          <option value="6000">6秒</option><option value="9000">9秒</option>
+        </select>
+      </label>
+      <div id="aiHttpRow">
+        <label class="line">URL <input id="aiUrl" placeholder="http://localhost:8787/move"></label>
+        <div class="row gap"><button id="aiTest" class="small">接続テスト</button><span id="aiTestResult" class="hint"></span></div>
+        <p class="hint">自作プログラムに局面を POST し、返ってきた指し手を指します。形式は <a href="https://github.com/yuk1siro/confes2027-yonin-shogi#自作aiをつなぐ" target="_blank" rel="noopener">README</a> を参照。</p>
+      </div>
+    </section>
+
     <section class="panel">
       <div class="row between">
         <h3>棋譜</h3>
@@ -136,6 +159,6 @@
 </dialog>
 
 <div id="toast" class="toast" hidden></div>
-<script type="module" src="js/app.js?v=3"></script>
+<script type="module" src="js/app.js?v=4"></script>
 </body>
 </html>

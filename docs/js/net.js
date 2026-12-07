@@ -2,7 +2,8 @@
 //  - HostSession : このブラウザが対局を管理（ローカル対局 / オンラインルームのホスト）
 //  - GuestSession: PeerJS (WebRTC P2P) でホストに接続
 //  - HttpSession : LAN サーバ (server/server.js) に HTTP で接続
-import { Match } from './match.js';
+import { Match } from './match.js?v=4';
+import { AutoPlayer } from './player-ai.js';
 
 const PEER_PREFIX = 'confes27-yonin-shogi-';
 const CODE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
@@ -205,40 +206,24 @@ export class HostSession extends BaseSession {
     });
   }
 
-  // ---- ホスト側 AI ----
+  // ---- ホスト側 AI（「AI（ホスト）」席） ----
   _initAI() {
-    this.worker = new Worker(new URL('./ai-worker.js', import.meta.url), { type: 'module' });
-    this.aiBusy = null;
-    this.reqId = 0;
-    this.worker.onmessage = (e) => {
-      const { id, move, depth, score, nodes } = e.data;
-      const job = this.aiBusy;
-      this.aiBusy = null;
-      if (!job || job.id !== id) return;
-      this.h.onAiInfo?.({ seat: job.seat, depth, score, nodes });
-      if (move !== null && this.match.clock?.startAt === job.startAt) {
-        this.match.handle(this.clientId, { t: 'move', seat: job.seat, move, ply: job.ply, passOnIllegal: true }, true);
-      }
-      this._schedule();
-    };
+    this.auto = new AutoPlayer(
+      (msg) => { const err = this.match.handle(this.clientId, msg, true); if (err) this.h.onError(err); },
+      (info) => this.h.onAiInfo?.(info),
+    );
   }
 
   _driveAI(snap) {
-    if (snap.phase !== 'playing' || !snap.game || this.aiBusy) return;
-    const seat = snap.game.pos.turn;
-    if (snap.seats[seat].kind !== 'ai') return;
-    const c = snap.config;
-    let t = c.aiThinkMs;
-    if (c.timed) t = Math.min(t, c.aiMoveMs - 700);
-    const id = ++this.reqId;
-    this.aiBusy = { id, seat, ply: snap.game.ply, startAt: snap.clock?.startAt };
-    this.worker.postMessage({ id, pos: snap.game.pos, timeMs: Math.max(100, t) });
+    const engines = new Map();
+    snap.seats.forEach((s, i) => { if (s.kind === 'ai') engines.set(i, { type: 'builtin', thinkMs: snap.config.aiThinkMs }); });
+    this.auto.update(snap, engines);
   }
 
   close() {
     clearInterval(this.timer);
     clearInterval(this.aliveTimer);
-    this.worker?.terminate();
+    this.auto?.close();
     this.peer?.destroy();
     this.relays?.forEach((c) => c.end(true));
   }

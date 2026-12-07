@@ -45,7 +45,7 @@ export class Match {
         const s = this.seats[msg.seat];
         if (!s) return '座席が不正です';
         if (s.kind !== 'open' && !(s.kind === 'human' && s.owner === clientId)) return 'その席は埋まっています';
-        this.seats[msg.seat] = { ...s, kind: 'human', owner: clientId, name: msg.name || this.clients.get(clientId)?.name || 'プレイヤー' };
+        this.seats[msg.seat] = { ...s, kind: 'human', owner: clientId, name: msg.name || this.clients.get(clientId)?.name || 'プレイヤー', engine: String(msg.engine || '').slice(0, 20) };
         this._changed();
         return null;
       }
@@ -65,7 +65,7 @@ export class Match {
           if (!this.allowAI) return 'このサーバではAI席は使えません（solver クライアントを接続してください）';
           this.seats[msg.seat] = { ...s, kind: 'ai', owner: null, name: 'AI' };
         } else if (msg.kind === 'open') this.seats[msg.seat] = { ...s, kind: 'open', owner: null, name: '' };
-        else if (msg.kind === 'human') this.seats[msg.seat] = { ...s, kind: 'human', owner: msg.owner ?? clientId, name: msg.name || this.clients.get(msg.owner ?? clientId)?.name || 'プレイヤー' };
+        else if (msg.kind === 'human') this.seats[msg.seat] = { ...s, kind: 'human', owner: msg.owner ?? clientId, name: msg.name || this.clients.get(msg.owner ?? clientId)?.name || 'プレイヤー', engine: String(msg.engine || '').slice(0, 20) };
         this._changed();
         return null;
       }
@@ -106,11 +106,23 @@ export class Match {
         try { m = moveFromJSON(msg.move); } catch { return '指し手の形式が不正です'; }
         const ok = this.game.play(m);
         if (!ok) {
-          // ルール: 指せない手を返した場合はパス
-          if (s.kind !== 'human' || msg.passOnIllegal) { this._passCurrent('不正な手', now); return '不正な手のためパスになりました'; }
+          // ルール: アルゴリズムが指せない手を返した場合はパス
+          if (s.kind === 'ai' || (msg.passOnIllegal && !this._isHumanSeat(seat))) { this._passCurrent('不正な手', now); return `${SEAT_NAMES[seat]}のAIが不正な手を返したためパスになりました`; }
           return '指せない手です';
         }
         this._afterTurn(seat, now);
+        return null;
+      }
+      case 'pass': {
+        // アルゴリズム席のみ（通信エラー・応答なし等をルールどおりパスとして扱う）
+        if (this.phase !== 'playing') return '対局中ではありません';
+        const seat = msg.seat;
+        const s = this.seats[seat];
+        if (!s || this._isHumanSeat(seat)) return 'パスできません';
+        if (!((s.kind === 'ai' && admin) || (s.kind === 'human' && s.owner === clientId))) return '自分の席ではありません';
+        if (this.game.turn !== seat) return '手番ではありません';
+        if (msg.ply != null && msg.ply !== this.game.ply) return '局面が更新されています';
+        this._passCurrent(String(msg.reason || 'パス').slice(0, 30), now);
         return null;
       }
       default:

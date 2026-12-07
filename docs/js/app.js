@@ -3,7 +3,8 @@ import {
   Position, SEAT_NAMES, TEAM_NAMES, PIECE_NAMES, HAND_TYPES, rot, team,
   mFrom, mTo, mPromo, mDrop, isDrop, sqFile, KING,
 } from './engine.js';
-import { HostSession, GuestSession, HttpSession } from './net.js?v=3';
+import { HostSession, GuestSession, HttpSession } from './net.js?v=4';
+import { AutoPlayer, buildRequest, callHttpAI } from './player-ai.js';
 
 const $ = (id) => document.getElementById(id);
 const ANG = [0, 90, 180, 270];
@@ -19,6 +20,23 @@ let sel = null;
 let legal = [];
 let aiInfo = {};
 let roomCode = null;
+
+// ---------- 自分のAI設定（北・東の席に座ったときに使う） ----------
+const aiCfg = Object.assign({ type: 'builtin', thinkMs: 3000, url: 'http://localhost:8787/move' }, JSON.parse(localStorage.getItem('aiCfg') || '{}'));
+const saveAiCfg = () => localStorage.setItem('aiCfg', JSON.stringify(aiCfg));
+const ENGINE_LABEL = { builtin: '内蔵ソルバー', http: '自作AI', manual: '手動' };
+let myAuto = null;
+function myEngines() {
+  const m = new Map();
+  if (aiCfg.type === 'manual') return m;
+  for (const seat of mySeats()) if (seat >= 2) m.set(seat, aiCfg.type === 'http' ? { type: 'http', url: aiCfg.url } : { type: 'builtin', thinkMs: aiCfg.thinkMs });
+  return m;
+}
+function driveMyAI() {
+  if (!session || !snap) return;
+  if (!myAuto) myAuto = new AutoPlayer((msg) => session.send(msg), (info) => { aiInfo[info.seat] = info; renderAiInfo(); });
+  myAuto.update(snap, myEngines());
+}
 
 // ---------- ホーム ----------
 const nameInput = $('nameInput');
@@ -64,6 +82,7 @@ if (params.get('room')) {
 function enterRoom(s) {
   session?.close();
   session = s;
+  myAuto?.close(); myAuto = null;
   snap = null; sel = null; aiInfo = {}; roomCode = null;
   $('roomCodeBox').hidden = true;
   $('home').hidden = true;
@@ -87,6 +106,7 @@ $('btnCopy').onclick = async () => {
 $('btnLeave').onclick = () => {
   if (snap?.phase === 'playing' && !confirm('対局を離れますか？' + (session.isHost && !(session instanceof HttpSession) ? '（ホストが離れるとルームは閉じます）' : ''))) return;
   session?.close(); session = null; snap = null;
+  myAuto?.close(); myAuto = null;
   const url = new URL(location.href); url.search = ''; history.replaceState(null, '', url);
   $('room').hidden = true; $('home').hidden = false;
   $('status').textContent = ''; $('status').className = 'status';
@@ -114,7 +134,11 @@ function viewSeat() {
   return mine.length ? mine[0] : 0;
 }
 function canAct() {
-  return snap && snap.phase === 'playing' && snap.game && !snap.game.over && mySeats().includes(snap.game.pos.turn);
+  if (!(snap && snap.phase === 'playing' && snap.game && !snap.game.over)) return false;
+  const t = snap.game.pos.turn;
+  if (!mySeats().includes(t)) return false;
+  // アルゴリズム席は AI が指す（「手動」設定のときだけ練習用に手で指せる）
+  return t < 2 || aiCfg.type === 'manual';
 }
 
 let lastPly = -1;
@@ -124,6 +148,7 @@ function onSnapshot() {
   if (ply !== lastPly) { sel = null; lastPly = ply; }
   legal = canAct() ? pos.legalMoves(pos.turn) : [];
   render();
+  driveMyAI();
 }
 
 // ---------- 盤 ----------
@@ -242,7 +267,7 @@ function renderSide() {
   else if (snap.phase === 'ended' && g?.result) ti.textContent = `${TEAM_NAMES[g.result.winnerTeam]}チームの勝ち（${g.result.reason}）`;
   else if (g) {
     const t = pos.turn;
-    ti.textContent = `${SEAT_NAMES[t]}（${TEAM_NAMES[team(t)]}・${ROLE(t)}）の手番` + (canAct() ? ' ― あなたの番です' : snap.seats[t].kind === 'ai' ? ' ― AI 思考中…' : '');
+    ti.textContent = `${SEAT_NAMES[t]}（${TEAM_NAMES[team(t)]}・${ROLE(t)}）の手番` + (canAct() ? ' ― あなたの番です' : (snap.seats[t].kind === 'ai' || (t >= 2 && snap.seats[t].kind === 'human')) ? ' ― AI 思考中…' : '');
   }
   $('scores').innerHTML = `<span>先手(南北) <b>${pos.teamScore(0)}</b>点</span><span>後手(西東) <b>${pos.teamScore(1)}</b>点</span>`;
 
@@ -258,27 +283,27 @@ function renderSide() {
     const mid = document.createElement('div');
     if (s) {
       if (s.kind === 'human') mid.innerHTML = (s.online !== null ? `<i class="dot ${s.online ? 'on' : 'off'}"></i>` : '');
-      mid.append(s.kind === 'ai' ? 'AI（ホストが実行）' : s.kind === 'open' ? '空席' : s.name + (s.owner === session.clientId ? '（あなた）' : ''));
+      mid.append(s.kind === 'ai' ? '内蔵AI（ホストが実行）' : s.kind === 'open' ? '空席' : (i >= 2 ? `${s.name}のAI` + (s.engine ? `（${s.engine}）` : '') : s.name) + (s.owner === session.clientId ? '（あなた）' : ''));
     }
     row.appendChild(mid);
     const ctl = document.createElement('div');
     if (s && lobby) {
       if (session.isHost) {
         const selEl = document.createElement('select');
-        const opts = [['open', '空席'], ['me', '自分']];
-        if (snap.allowAI) opts.push(['ai', 'AI']);
+        const opts = [['open', '空席'], ['me', i >= 2 ? '自分のAI' : '自分']];
+        if (snap.allowAI) opts.push(['ai', '内蔵AI（ホスト）']);
         if (s.kind === 'human' && s.owner !== session.clientId) opts.push(['other', s.name]);
         for (const [val, label] of opts) { const o = document.createElement('option'); o.value = val; o.textContent = label; selEl.appendChild(o); }
         selEl.value = s.kind === 'human' ? (s.owner === session.clientId ? 'me' : 'other') : s.kind;
         selEl.onchange = () => {
           const val = selEl.value;
-          if (val === 'me') session.send({ t: 'setSeat', seat: i, kind: 'human', owner: session.clientId, name: playerName() });
+          if (val === 'me') session.send({ t: 'setSeat', seat: i, kind: 'human', owner: session.clientId, name: playerName(), engine: i >= 2 ? ENGINE_LABEL[aiCfg.type] : '' });
           else if (val === 'ai' || val === 'open') session.send({ t: 'setSeat', seat: i, kind: val });
         };
         ctl.appendChild(selEl);
       } else if (s.kind === 'open') {
-        const bt = document.createElement('button'); bt.className = 'small primary'; bt.textContent = '座る';
-        bt.onclick = () => session.send({ t: 'sit', seat: i, name: playerName() });
+        const bt = document.createElement('button'); bt.className = 'small primary'; bt.textContent = i >= 2 ? '自分のAIで座る' : '座る';
+        bt.onclick = () => session.send({ t: 'sit', seat: i, name: playerName(), engine: i >= 2 ? ENGINE_LABEL[aiCfg.type] : '' });
         ctl.appendChild(bt);
       } else if (s.owner === session.clientId) {
         const bt = document.createElement('button'); bt.className = 'small'; bt.textContent = '立つ';
@@ -367,8 +392,45 @@ function renderOverlay() {
 
 function renderAiInfo() {
   const el = $('aiInfo');
-  el.textContent = Object.entries(aiInfo).map(([s, i]) => `${SEAT_NAMES[s]}AI: 深さ${i.depth} 評価${i.score > 0 ? '+' : ''}${i.score} (${Math.round(i.nodes / 1000)}k局面)`).join(' / ');
+  // 大会ルール: 人間がAIの評価を参考にしないよう、評価値は表示しない
+  el.textContent = Object.entries(aiInfo).map(([s, i]) => {
+    const who = `${SEAT_NAMES[s]}AI`;
+    if (i.thinking) return `${who}: 思考中…`;
+    if (i.error) return `${who}: ${i.error}`;
+    if (i.engine === 'http') return `${who}: 応答 ${(i.ms / 1000).toFixed(1)}秒`;
+    return `${who}: 深さ${i.depth ?? '-'} ${(i.ms / 1000).toFixed(1)}秒`;
+  }).join(' / ');
 }
+
+// ---------- 自分のAI 設定パネル ----------
+function setupAiPanel() {
+  const type = $('aiType'), think = $('aiThink'), url = $('aiUrl');
+  type.value = aiCfg.type; think.value = String(aiCfg.thinkMs); url.value = aiCfg.url;
+  const sync = () => {
+    $('aiThinkRow').hidden = aiCfg.type !== 'builtin';
+    $('aiHttpRow').hidden = aiCfg.type !== 'http';
+  };
+  sync();
+  const changed = () => {
+    aiCfg.type = type.value; aiCfg.thinkMs = Number(think.value); aiCfg.url = url.value.trim();
+    saveAiCfg(); sync();
+    // 着席中のアルゴリズム席の表示を更新
+    for (const seat of mySeats()) if (seat >= 2 && snap?.phase !== 'playing') session.send({ t: 'sit', seat, name: playerName(), engine: ENGINE_LABEL[aiCfg.type] });
+    onSnapshotSafe();
+  };
+  type.onchange = changed; think.onchange = changed; url.onchange = changed;
+  $('aiTest').onclick = async () => {
+    const res = $('aiTestResult');
+    res.textContent = '問い合わせ中…';
+    const g = { pos: Position.initial().toJSON(), ply: 0 };
+    g.pos.turn = 2;
+    const t0 = Date.now();
+    const r = await callHttpAI(url.value.trim(), buildRequest(g, 2, 9000), 10000);
+    res.textContent = r.move !== null ? `OK: 指し手を受信（${Date.now() - t0}ms）` : `NG: ${r.error || 'パスが返りました'}`;
+  };
+}
+function onSnapshotSafe() { if (snap) onSnapshot(); else render(); }
+setupAiPanel();
 
 const fmt = (ms) => {
   ms = Math.max(0, ms);

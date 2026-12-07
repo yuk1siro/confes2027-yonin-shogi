@@ -187,3 +187,8 @@ input, select { border: 1px solid var(--line); background: var(--card); border-r
   :root { --bs: min(80vw, 58vh); }
   .side { max-width: none; }
 }
+
+.ai-panel .hint, .hint { font-size: .78em; color: var(--muted); margin: .2em 0 .5em; line-height: 1.5; }
+.ai-panel .line { display: flex; align-items: center; gap: .5em; font-size: .88em; margin: .35em 0; }
+.ai-panel .line input { flex: 1; min-width: 0; }
+.ai-panel a { color: inherit; }
