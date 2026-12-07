@@ -34,7 +34,7 @@
 自分のPCで HTTP サーバとして動く AI を作り、サイトの「自分のAI」で **自作AI（HTTP）** を選んで URL を入れます。
 （ブラウザが `http://localhost` に直接アクセスするので、AI はブラウザと同じPCで動かします。「接続テスト」で疎通確認できます）
 
-> 生成AI（ChatGPT / Claude / Gemini など）に手伝ってもらうときは、[AI_PROMPT.md](AI_PROMPT.md) の依頼文をそのまま貼り付けてください。ルールと通信仕様を説明したうえで、動く最小のAIから順に作ってもらえます。
+> 生成AI（ChatGPT / Claude / Gemini など）に手伝ってもらうときは、[依頼文のページ](https://yuk1siro.github.io/confes2027-yonin-shogi/ai-prompt.html)（本文: [docs/ai-prompt.txt](docs/ai-prompt.txt)）で「依頼文をコピー」して貼り付けてください。ルールと通信仕様を説明したうえで、動く最小のAIから順に作ってもらえます。
 
 ```bash
 python solver/template_ai.py      # Python テンプレート（ランダムな合法手）。decide() を書き換える

@@ -1,10 +1,3 @@
-# 生成AIに渡す依頼文（自作の四人将棋AIを作る・つなぐ）
-
-下の「ここから」〜「ここまで」をコピーして、ChatGPT / Claude / Gemini などにそのまま貼ってください。
-最後の【私の状況】だけ自分に合わせて書き換えます。
-
----ここから---
-
 あなたは競技プログラミングとゲームAIに詳しいアシスタントです。
 「四人将棋（ダブルス）」で対局するAIプログラムを作るのを手伝ってください。
 作ったAIは、私のPCで **HTTPサーバー** として動かします。対戦サイト https://yuk1siro.github.io/confes2027-yonin-shogi/ の「自分のAI → 自作AI（HTTP）」にURLを登録すると、自分の手番のたびに局面がPOSTされます。AIは指し手をJSONで返します。
@@ -97,9 +90,3 @@ OPTIONS（プリフライト）には 204 と上のヘッダーを返してく�
 - プログラミング経験: 例）授業でPythonを少し
 - OS: 例）Windows 11
 
----ここまで---
-
-## 参考
-
-- Python のテンプレート（ランダムな合法手を返します）: [solver/template_ai.py](solver/template_ai.py)
-- JavaScript で内蔵ソルバーを動かす例: [solver/http-ai.js](solver/http-ai.js)

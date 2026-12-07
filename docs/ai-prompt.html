@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>自作AIを生成AIと作る — 四人将棋ダブルス</title>
+<meta name="description" content="ChatGPT / Claude / Gemini などに貼り付けるだけで、四人将棋ダブルスの自作AIづくりを手伝ってもらえる依頼文">
+<meta property="og:title" content="自作AIを生成AIと作る — 四人将棋ダブルス">
+<meta property="og:description" content="生成AIに貼り付ける依頼文。ルールと通信仕様を説明し、動く最小のAIから順に作ってもらえます。">
+<meta name="theme-color" content="#f5f2eb" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#171614" media="(prefers-color-scheme: dark)">
+<link rel="stylesheet" href="css/style.css?v=5">
+<style>
+  .pp { max-width: 820px; margin: 0 auto; padding: 28px 20px 64px; }
+  .pp h1 { font-family: var(--serif); font-size: clamp(1.5rem, 4vw, 2rem); margin: 6px 0 10px; line-height: 1.35; }
+  .pp .lead { color: var(--ink-2); line-height: 1.8; margin: 0 0 20px; }
+  .pp ol.steps { padding-left: 1.3em; line-height: 1.9; color: var(--ink-2); margin: 0 0 22px; }
+  .pp ol.steps b { color: var(--ink); }
+  .pp .bar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 0 0 10px; }
+  .pp .bar .msg { color: var(--ok); font-size: .9rem; min-height: 1.2em; }
+  .pp textarea {
+    width: 100%; height: min(62vh, 640px); resize: vertical;
+    font: .85rem/1.65 var(--mono); color: var(--ink);
+    background: var(--surface); border: 1px solid var(--line-2); border-radius: 10px;
+    padding: 14px 16px; tab-size: 2;
+  }
+  .pp textarea:focus { outline: 2px solid var(--sente); outline-offset: 1px; }
+  .pp .note { color: var(--muted); font-size: .88rem; line-height: 1.7; margin-top: 14px; }
+  .pp .note a, .pp .lead a { color: var(--sente); }
+</style>
+</head>
+<body>
+<header class="topbar">
+  <a href="./" class="brand"><span class="brand-mark" aria-hidden="true">四</span>四人将棋<small>ダブルス</small></a>
+</header>
+
+<main class="pp">
+  <p class="kicker">自作AIの作り方</p>
+  <h1>生成AIに手伝ってもらって、自分のAIを作る</h1>
+  <p class="lead">下の依頼文を ChatGPT / Claude / Gemini などにそのまま貼り付けると、四人将棋のルールとこのサイトへのつなぎ方を理解したうえで、AIづくりを手伝ってくれます。</p>
+
+  <ol class="steps">
+    <li>いちばん下の <b>【私の状況】</b>（使う言語・経験・OS）を自分に合わせて書き換える（この枠の中で直接編集できます）</li>
+    <li><b>「依頼文をコピー」</b>を押して、生成AIのチャットに貼り付ける</li>
+    <li>出てきたコードを動かし、<a href="./">対戦サイト</a>の「自分のAI → 自作AI（HTTP）」で <b>接続テスト</b> する</li>
+  </ol>
+
+  <div class="bar">
+    <button id="copy" class="primary">依頼文をコピー</button>
+    <button id="share" hidden>このページを共有</button>
+    <button id="reset" class="small">元に戻す</button>
+    <span id="msg" class="msg" role="status" aria-live="polite"></span>
+  </div>
+  <textarea id="prompt" spellcheck="false" aria-label="生成AIへの依頼文">読み込み中…</textarea>
+
+  <p class="note">
+    Python のひな形（ランダムな合法手を返す）: <a href="https://github.com/yuk1siro/confes2027-yonin-shogi/blob/main/solver/template_ai.py" target="_blank" rel="noopener">solver/template_ai.py</a>
+    ・ 仕様の詳細: <a href="https://github.com/yuk1siro/confes2027-yonin-shogi#自作aiをつなぐ" target="_blank" rel="noopener">README</a><br>
+    ブラウザは Chrome / Edge / Firefox を使ってください（Safari は https のページから localhost への通信をブロックします）。
+  </p>
+</main>
+
+<script>
+  const ta = document.getElementById('prompt');
+  const msg = document.getElementById('msg');
+  let original = '';
+  const say = (t) => { msg.textContent = t; clearTimeout(say.t); say.t = setTimeout(() => (msg.textContent = ''), 2500); };
+
+  fetch('ai-prompt.txt?v=1').then((r) => r.text()).then((t) => { original = t.trimEnd() + '\n'; ta.value = original; })
+    .catch(() => { ta.value = '依頼文を読み込めませんでした。ページを再読み込みしてください。'; });
+
+  document.getElementById('copy').onclick = async () => {
+    try { await navigator.clipboard.writeText(ta.value); }
+    catch { ta.select(); document.execCommand('copy'); }
+    say('コピーしました。生成AIに貼り付けてください');
+  };
+  document.getElementById('reset').onclick = () => { ta.value = original; say('元に戻しました'); };
+
+  const share = document.getElementById('share');
+  if (navigator.share) {
+    share.hidden = false;
+    share.onclick = () => navigator.share({ title: document.title, url: location.href.split('#')[0] }).catch(() => {});
+  }
+</script>
+</body>
+</html>
