@@ -15,6 +15,12 @@ export class Match {
   constructor(opts = {}) {
     this.config = { ...DEFAULT_CONFIG, ...(opts.config || {}) };
     this.allowAI = opts.allowAI ?? true;
+    // true: アルゴリズムの指し手は締切（1手10秒）まで何度でも送り直せ、最後に送った手が適用される（大会要項どおり）
+    //       msg.final=true の手はその場で確定する（練習用の追加機能）
+    this.lastMoveWins = opts.lastMoveWins ?? false;
+    this.pending = null; // {seat, ply, move, count}
+    // true: 接続が切れた人の席に別の人（再起動したクライアント等）が座れる（LAN サーバ用）
+    this.takeOfflineSeats = opts.takeOfflineSeats ?? false;
     this.seats = [0, 1, 2, 3].map((i) => ({ kind: 'open', name: '', owner: null, role: i >= 2 ? 'アルゴリズム' : '人間' }));
     this.clients = new Map(); // clientId -> {name, online}
     this.phase = 'lobby';
@@ -44,7 +50,8 @@ export class Match {
       case 'sit': {
         const s = this.seats[msg.seat];
         if (!s) return '座席が不正です';
-        if (s.kind !== 'open' && !(s.kind === 'human' && s.owner === clientId)) return 'その席は埋まっています';
+        const offline = this.takeOfflineSeats && s.kind === 'human' && this.clients.get(s.owner)?.online === false;
+        if (s.kind !== 'open' && !offline && !(s.kind === 'human' && s.owner === clientId)) return 'その席は埋まっています';
         this.seats[msg.seat] = { ...s, kind: 'human', owner: clientId, name: msg.name || this.clients.get(clientId)?.name || 'プレイヤー', engine: String(msg.engine || '').slice(0, 20) };
         this._changed();
         return null;
@@ -82,7 +89,7 @@ export class Match {
         return null;
       case 'reset':
         if (!admin) return '権限がありません';
-        this.phase = 'lobby'; this.game = null; this.clock = null; this.message = '';
+        this.phase = 'lobby'; this.game = null; this.clock = null; this.message = ''; this.pending = null;
         this._changed();
         return null;
       case 'resign': {
@@ -103,7 +110,16 @@ export class Match {
         if (this.game.turn !== seat) return '手番ではありません';
         if (msg.ply != null && msg.ply !== this.game.ply) return '局面が更新されています';
         let m;
-        try { m = moveFromJSON(msg.move); } catch { return '指し手の形式が不正です'; }
+        try { m = moveFromJSON(msg.move); } catch { m = null; }
+        if (this.lastMoveWins && !this._isHumanSeat(seat) && this.config.timed) {
+          // 締切までは保留して上書き。適用は tick()（締切）か final のとき
+          if (this.clock.deadline && now >= this.clock.deadline) return '時間切れです';
+          this.pending = { seat, ply: this.game.ply, move: m, count: (this.pending?.count || 0) + 1 };
+          if (msg.final) this._applyPending(now);
+          else this._changed();
+          return null;
+        }
+        if (m === null) return '指し手の形式が不正です';
         const ok = this.game.play(m);
         if (!ok) {
           // ルール: アルゴリズムが指せない手を返した場合はパス
@@ -148,7 +164,18 @@ export class Match {
 
   _isHumanSeat(seat) { return this.seats[seat].role === '人間'; }
 
+  /** 保留中の指し手を適用（指せない手・形式不正ならパス） */
+  _applyPending(now) {
+    const p = this.pending;
+    this.pending = null;
+    if (!p || p.seat !== this.game.turn || p.ply !== this.game.ply) return false;
+    if (p.move === null || !this.game.play(p.move)) { this._passCurrent('不正な手', now); return true; }
+    this._afterTurn(p.seat, now);
+    return true;
+  }
+
   _setDeadline(now) {
+    this.pending = null;
     const ck = this.clock, c = this.config;
     ck.turnStart = now;
     if (!c.timed || this.game.over) { ck.deadline = null; return; }
@@ -193,6 +220,7 @@ export class Match {
       return;
     }
     if (ck.deadline && now >= ck.deadline) {
+      if (this.pending && this._applyPending(now)) return;
       const seat = this.game.turn;
       if (this._isHumanSeat(seat)) this.clock.bank[seat] = 0;
       this.game.pass('時間切れ');
@@ -234,6 +262,8 @@ export class Match {
       clients: [...this.clients.entries()].map(([id, c]) => ({ id, ...c })),
       game: this.game ? this.game.toJSON() : null,
       clock: this.clock,
+      // 送り直しの回数だけ公開（指し手の中身は締切まで秘密）
+      pending: this.pending ? { seat: this.pending.seat, count: this.pending.count } : null,
       message: this.message,
     };
   }

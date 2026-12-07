@@ -112,25 +112,51 @@ node server/server.js --port 8080
 ```
 
 - 同じ LAN の端末でブラウザから `http://<サーバPCのIP>:8080/` を開き「LAN 対局に参加」
-- ソルバーをアルゴリズム席に接続:
+- アルゴリズム席（北・東）には、各チームのプログラムが **クライアントとしてサーバに接続** します（大会と同じ向き）
+
+### 自分のAIを LAN サーバにつなぐ（テンプレート）
+
+通信と指し手の送信だけを書いたテンプレートがあります。1ファイルで動き、依存パッケージはありません。
+**思考部分 `think()` だけ書き換えれば** そのまま対局に参加できます（他チームに渡してもOK）。
+
+```bash
+python solver/lan_client.py --server http://<サーバPCのIP>:8080 --seat 2 --name TeamA   # Python 3.8+
+node   solver/lan_client.js --server http://<サーバPCのIP>:8080 --seat 3 --name TeamB   # Node.js 18+
+```
+
+`think(req, submit, timeUp)` には局面・持ち駒・**合法手の一覧**・残り時間が渡されます（形式はサイトの「自作AI（HTTP）」と同じ）。
+`submit(move)` は何度呼んでもよく、**締切（1手10秒）までに最後に送った手が適用** されます。反復深化なら深さごとに `submit` しておくと、時間切れでも一番深く読んだ手が指されます。
+
+内蔵ソルバーで参加する場合:
 
 ```bash
 node solver/client.js --server http://<サーバPCのIP>:8080 --seat 2 --time 8000   # 北
-node solver/client.js --server http://<サーバPCのIP>:8080 --seat 3 --time 8000   # 東
 ```
+
+### 指し手のルール（大会要項どおり）
+
+- アルゴリズム席の指し手は、締切までは **保留** され、何度でも送り直せます。締切の時点で **最後に送った手** が適用されます
+- 最後に送った手が指せない手・形式不正ならパス。何も送らなければ時間切れでパス
+- 送った手の中身は締切まで他の人には見えません（`/api/state` の `pending` には送信回数だけ出ます）
+- `final: true` を付けた手はその場で確定します（練習を早く回すための **このサーバ独自の機能**。本番の競技サーバにあるとは限らないので、無くても動くように作ってください）
+- 人間席（南・西）の手は従来どおり、送った時点で確定します
+- 接続が5秒以上切れたクライアントの席には、別のクライアントが座り直せます（クライアントの再起動用）
 
 ### HTTP API
 
 | メソッド | パス | 内容 |
 |---|---|---|
 | GET | `/api/state?clientId=..` | 対局スナップショット（盤面・持ち駒・手番・時計・棋譜） |
+| GET | `/api/turn?clientId=..&seat=N` | 自分の手番なら `{myTurn:true, ply, timeLeftMs, board, hands, turn, legalMoves, sent, ...}`、違えば `{myTurn:false, phase, seatOwner}` |
 | POST | `/api/cmd` | `{clientId, msg}`。msg = `{t:'sit',seat,name}` / `{t:'leave',seat}` / `{t:'config',config}` / `{t:'start'}` / `{t:'reset'}` / `{t:'resign',seat}` |
-| POST | `/api/move` | `{clientId, seat, ply, move}` |
+| POST | `/api/move` | `{clientId, seat, ply, move, final?}` |
 
 - 座標: `sq = y*9 + x`、x=0 が9筋（西側）、y=0 が一段目（北側）
 - 盤の値: `対局者番号*16 + 駒種`（駒種 0空 1歩 2銀 3金 4飛 5王 6と 7成銀 8竜）、対局者 0南 1西 2北 3東
 - 持ち駒: `hands[対局者] = [歩, 銀, 金, 飛]`
 - 指し手: `{from:{x,y}|null, to:{x,y}, drop:'P'|'S'|'G'|'R'|null, promote:bool}`
+
+> 本番の通信仕様（HTTP WebAPI 予定）はまだ配布されていません。このAPIは練習用の推測です。仕様が出たら各クライアントの `api()` まわりだけ書き換えれば流用できます。
 
 ## 構成
 
@@ -147,6 +173,8 @@ docs/                 GitHub Pages で公開するサイト
   js/app.js           画面
 server/server.js      LAN 対局サーバ
 solver/client.js      LAN サーバ用ソルバークライアント
+solver/lan_client.py  LAN 接続テンプレート（通信と送信だけ・Python）
+solver/lan_client.js  LAN 接続テンプレート（通信と送信だけ・Node.js）
 solver/solve.js       単体ソルバー（標準入力の局面 → 最善手）
 solver/http-ai.js     内蔵ソルバーを「自作AI（HTTP）」として動かすサンプル
 solver/template_ai.py 自作AI の Python テンプレート

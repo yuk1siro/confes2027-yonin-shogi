@@ -23,7 +23,7 @@ async function cmd(msg) {
   return r.json();
 }
 async function sendMove(seat, ply, move) {
-  const r = await fetch(`${SERVER}/api/move`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ clientId, seat, ply, move }) });
+  const r = await fetch(`${SERVER}/api/move`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ clientId, seat, ply, move, final: true }) });
   return r.json();
 }
 

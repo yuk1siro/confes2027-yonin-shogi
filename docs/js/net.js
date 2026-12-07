@@ -7,8 +7,8 @@
 //  - ホスト⇔参加者で 4 秒ごとに ping/pong。12 秒応答がなければ切断とみなし、全経路で再接続
 //  - ホストの時計はワーカー上のタイマーで回す（タブが裏に回ってもタイマーが間引かれない）
 //  - ホストがページを再読込しても、同じタブなら同じルームコード・同じ局面で再開できる
-import { Match } from './match.js?v=5';
-import { AutoPlayer } from './player-ai.js?v=5';
+import { Match } from './match.js?v=6';
+import { AutoPlayer } from './player-ai.js?v=6';
 
 const PEER_PREFIX = 'confes27-yonin-shogi-';
 const CODE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';

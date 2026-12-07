@@ -53,7 +53,7 @@ export class AutoPlayer {
 
   _ensureWorker() {
     if (this.worker) return;
-    this.worker = new Worker(new URL('./ai-worker.js?v=5', import.meta.url), { type: 'module' });
+    this.worker = new Worker(new URL('./ai-worker.js?v=6', import.meta.url), { type: 'module' });
     this.worker.onmessage = (e) => this._resolve?.(e.data);
     // ワーカーが落ちたら作り直し、その手はエラー扱いにする
     this.worker.onerror = (e) => { console.warn('AI worker', e.message); this._killWorker(); this._resolve?.({ id: this.reqId, move: null, error: 'AI の内部エラー' }); };
@@ -90,7 +90,7 @@ export class AutoPlayer {
       const body = buildRequest(snap.game, seat, limit - 1000);
       this.onInfo({ seat, thinking: true, engine: 'http' });
       callHttpAI(eng.url, body, Math.max(500, limit - 800)).then((r) => {
-        if (r.move !== null) finish({ t: 'move', seat, ply, move: r.move, passOnIllegal: true }, { engine: 'http', error: r.error });
+        if (r.move !== null) finish({ t: 'move', seat, ply, move: r.move, passOnIllegal: true, final: true }, { engine: 'http', error: r.error });
         else finish({ t: 'pass', seat, ply, reason: r.error || 'パス' }, { engine: 'http', error: r.error || 'パスを返しました' });
       });
     } else {
@@ -107,7 +107,7 @@ export class AutoPlayer {
         if (d.id !== id) return;
         this._resolve = null;
         clearTimeout(watchdog);
-        if (d.move != null) finish({ t: 'move', seat, ply, move: d.move, passOnIllegal: true }, { engine: 'builtin', depth: d.depth, nodes: d.nodes });
+        if (d.move != null) finish({ t: 'move', seat, ply, move: d.move, passOnIllegal: true, final: true }, { engine: 'builtin', depth: d.depth, nodes: d.nodes });
         else finish({ t: 'pass', seat, ply, reason: d.error || '合法手なし' }, { engine: 'builtin', error: d.error });
       };
       try { this.worker.postMessage({ id, pos: snap.game.pos, timeMs: thinkMs }); } catch (e) { this._resolve({ id, move: null, error: 'AI を起動できません' }); }

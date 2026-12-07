@@ -3,8 +3,8 @@ import {
   Position, SEAT_NAMES, TEAM_NAMES, PIECE_NAMES, HAND_TYPES, rot, team,
   mFrom, mTo, mPromo, mDrop, isDrop, sqFile, KING,
 } from './engine.js';
-import { HostSession, GuestSession, HttpSession, savedHostRoom, clearSavedHostRoom } from './net.js?v=5';
-import { AutoPlayer, buildRequest, callHttpAI } from './player-ai.js?v=5';
+import { HostSession, GuestSession, HttpSession, savedHostRoom, clearSavedHostRoom } from './net.js?v=6';
+import { AutoPlayer, buildRequest, callHttpAI } from './player-ai.js?v=6';
 
 const $ = (id) => document.getElementById(id);
 const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };

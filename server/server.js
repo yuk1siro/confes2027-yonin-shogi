@@ -8,22 +8,29 @@
 //   POST /api/cmd   {clientId, msg}       → msg = {t:'sit',seat,name} / {t:'leave',seat} / {t:'setSeat',seat,kind}
 //                                           / {t:'config',config} / {t:'start'} / {t:'reset'} / {t:'resign',seat}
 //                                           / {t:'move',seat,ply,move}
-//   POST /api/move  {clientId, seat, ply, move}  （cmd の move の省略形）
+//   GET  /api/turn?clientId=..&seat=N    → 自分の手番なら {myTurn:true, seat, ply, timeLeftMs, board, hands, legalMoves, ...}
+//                                           （サイトの「自作AI（HTTP）」に POST される本文と同じ形）、違えば {myTurn:false, phase}
+//   POST /api/move  {clientId, seat, ply, move, final?}  （cmd の move の省略形）
 //   move = {from:{x,y}|null, to:{x,y}, drop:'P'|'S'|'G'|'R'|null, promote:bool}
 //          x=0 が9筋（西側）、y=0 が一段目（北側）
+//
+// アルゴリズム席（北・東）の指し手は大会要項どおり「1手10秒の締切までなら何度でも送り直せて、最後に送った手が適用」。
+// 締切の時点で適用されるので、送った後もすぐには手番が進まない。
+// final:true を付けた手はその場で確定する（練習を早く回すための追加機能。本番の競技サーバにあるとは限らない）。
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { Match } from '../docs/js/match.js';
+import { buildRequest } from '../docs/js/player-ai.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, '../docs');
 const argPort = process.argv.indexOf('--port');
 const PORT = Number(argPort >= 0 ? process.argv[argPort + 1] : process.env.PORT || 8080);
 
-const match = new Match({ allowAI: false });
+const match = new Match({ allowAI: false, lastMoveWins: true, takeOfflineSeats: true });
 const lastSeen = new Map();
 setInterval(() => {
   match.tick();
@@ -67,6 +74,18 @@ const server = http.createServer(async (req, res) => {
       touch(url.searchParams.get('clientId'));
       return send(res, 200, match.snapshot());
     }
+    if (url.pathname === '/api/turn') {
+      const clientId = url.searchParams.get('clientId');
+      touch(clientId);
+      const seat = Number(url.searchParams.get('seat'));
+      const s = match.seats[seat];
+      if (!s) return send(res, 400, { error: 'seat は 0〜3' });
+      const myTurn = match.phase === 'playing' && !match.game.over && match.game.turn === seat && s.owner === clientId;
+      if (!myTurn) return send(res, 200, { myTurn: false, phase: match.phase, seatOwner: s.owner === clientId, result: match.phase === 'ended' ? match.game.result : null });
+      const deadline = match.clock?.deadline;
+      const timeLeftMs = deadline ? Math.max(0, deadline - Date.now()) : null;
+      return send(res, 200, { myTurn: true, timeLeftMs, sent: match.pending?.seat === seat ? match.pending.count : 0, ...buildRequest(match.game.toJSON(), seat, timeLeftMs ?? 60000) });
+    }
     if (url.pathname === '/api/cmd' && req.method === 'POST') {
       const body = await readBody(req);
       const clientId = String(body.clientId || '').slice(0, 40);
@@ -79,7 +98,7 @@ const server = http.createServer(async (req, res) => {
       const body = await readBody(req);
       const clientId = String(body.clientId || '').slice(0, 40);
       touch(clientId);
-      const error = match.handle(clientId, { t: 'move', seat: body.seat, ply: body.ply, move: body.move, passOnIllegal: true }, true);
+      const error = match.handle(clientId, { t: 'move', seat: body.seat, ply: body.ply, move: body.move, final: !!body.final, passOnIllegal: true }, true);
       return send(res, 200, { ok: !error, error, v: match.version });
     }
     // 静的ファイル
