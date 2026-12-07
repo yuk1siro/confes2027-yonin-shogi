@@ -18,6 +18,13 @@ function newCode() {
   return s;
 }
 
+// P2P が通らない回線（モバイル回線・学校のネットワーク等）向けの中継（公開 MQTT ブローカー）
+const RELAY_TOPIC = 'confes27-yonin-shogi/v1/';
+const RELAYS = [
+  { url: 'wss://broker.emqx.io:8084/mqtt', opts: {} },
+  { url: 'wss://public.cloud.shiftr.io', opts: { username: 'public', password: 'public' } }, // 443番ポート
+];
+
 const PEER_OPTS = {
   debug: 1,
   config: {
@@ -59,7 +66,7 @@ export class HostSession extends BaseSession {
     else m.handle(this.clientId, { t: 'sit', seat: 1, name }, true);
     m.handle(this.clientId, { t: 'setSeat', seat: 2, kind: 'ai' }, true);
     m.handle(this.clientId, { t: 'setSeat', seat: 3, kind: 'ai' }, true);
-    if (online) this._openPeer(); else this.h.onStatus('ローカル対局', 'ok');
+    if (online) this._openOnline(); else this.h.onStatus('ローカル対局', 'ok');
   }
 
   send(msg) {
@@ -79,44 +86,104 @@ export class HostSession extends BaseSession {
     });
   }
 
-  _openPeer(retry = 0) {
-    if (typeof Peer === 'undefined') { this.h.onStatus('PeerJS を読み込めませんでした（ネット接続を確認）', 'err'); return; }
+  // ---- オンライン（P2P と中継を併用） ----
+  _openOnline() {
     this.code = newCode();
     this.h.onStatus('ルームを作成中…', 'wait');
+    this.channelsUp = new Set();
+    this._openPeer();
+    this._openRelays();
+    // 中継経由の参加者は ping が途絶えたらオフライン扱い
+    this.aliveTimer = setInterval(() => {
+      const now = Date.now();
+      for (const [cid, conn] of this.conns) {
+        if (conn.kind === 'relay' && now - conn.lastSeen > 15000) {
+          this.conns.delete(cid);
+          this.match.setClient(cid, undefined, false);
+        }
+      }
+    }, 5000);
+  }
+
+  _channelUp(name, up) {
+    if (up) this.channelsUp.add(name); else this.channelsUp.delete(name);
+    if (this.channelsUp.size) this.h.onStatus(`ルーム公開中（コード ${this.code}）`, 'ok', this.code);
+    else this.h.onStatus('通信サーバに接続できません。再接続中…', 'err');
+  }
+
+  /** 参加者からのメッセージ（経路に関係なく共通） */
+  _onClientData(conn, msg) {
+    if (!msg || typeof msg !== 'object') return;
+    if (msg.t === 'hello') conn.cid = String(msg.clientId || '').slice(0, 40);
+    if (!conn.cid) return;
+    conn.lastSeen = Date.now();
+    const cur = this.conns.get(conn.cid);
+    if (cur !== conn) {
+      if (cur && cur.kind === 'p2p' && conn.kind === 'p2p') cur.close();
+      this.conns.set(conn.cid, conn);
+      if (msg.t !== 'hello') this.match.setClient(conn.cid, undefined, true);
+    }
+    if (msg.t === 'hello') {
+      this.match.setClient(conn.cid, String(msg.name || 'ゲスト').slice(0, 20), true);
+      conn.send({ t: 'state', snap: this.match.snapshot() });
+      return;
+    }
+    if (msg.t === 'ping') return;
+    if (msg.name) msg.name = String(msg.name).slice(0, 20);
+    const err = this.match.handle(conn.cid, msg, false);
+    if (err) conn.send({ t: 'error', msg: err });
+  }
+
+  _openPeer() {
+    if (typeof Peer === 'undefined') return;
     const peer = new Peer(PEER_PREFIX + this.code, PEER_OPTS);
     this.peer = peer;
-    peer.on('open', () => this.h.onStatus(`ルーム公開中（コード ${this.code}）`, 'ok', this.code));
-    peer.on('error', (e) => {
-      if (e.type === 'unavailable-id' && retry < 5) { peer.destroy(); this._openPeer(retry + 1); return; }
-      this.h.onStatus('通信エラー: ' + e.type, 'err');
-    });
+    peer.on('open', () => this._channelUp('p2p', true));
+    peer.on('error', (e) => { if (e.type === 'unavailable-id') peer.destroy(); console.warn('peer', e.type); });
     peer.on('disconnected', () => {
-      this.h.onStatus('シグナリングサーバから切断。再接続中…', 'wait');
-      setTimeout(() => { if (!peer.destroyed) peer.reconnect(); }, 1500);
+      this._channelUp('p2p', false);
+      setTimeout(() => { if (!peer.destroyed) peer.reconnect(); }, 2000);
     });
     peer.on('connection', (conn) => {
-      conn.on('data', (msg) => {
-        if (!msg || typeof msg !== 'object') return;
-        if (msg.t === 'hello') {
-          conn.cid = String(msg.clientId || conn.peer).slice(0, 40);
-          const old = this.conns.get(conn.cid);
-          if (old && old !== conn) old.close();
-          this.conns.set(conn.cid, conn);
-          this.match.setClient(conn.cid, String(msg.name || 'ゲスト').slice(0, 20), true);
-          conn.send({ t: 'state', snap: this.match.snapshot() });
-          return;
-        }
-        if (!conn.cid) return;
-        if (msg.name) msg.name = String(msg.name).slice(0, 20);
-        const err = this.match.handle(conn.cid, msg, false);
-        if (err) conn.send({ t: 'error', msg: err });
-      });
+      conn.kind = 'p2p';
+      conn.on('data', (msg) => this._onClientData(conn, msg));
       conn.on('close', () => {
         if (conn.cid && this.conns.get(conn.cid) === conn) {
           this.conns.delete(conn.cid);
           this.match.setClient(conn.cid, undefined, false);
         }
       });
+    });
+  }
+
+  _openRelays() {
+    if (typeof mqtt === 'undefined') return;
+    this.relays = RELAYS.map((r, i) => {
+      const client = mqtt.connect(r.url, { ...r.opts, clientId: 'h' + this.clientId + i + Math.random().toString(36).slice(2, 6), reconnectPeriod: 3000, connectTimeout: 8000 });
+      const base = RELAY_TOPIC + this.code;
+      client.on('connect', () => { client.subscribe(base + '/h', { qos: 1 }); this._channelUp('relay' + i, true); });
+      client.on('close', () => this._channelUp('relay' + i, false));
+      client.on('error', (e) => console.warn('relay', r.url, e.message));
+      client.on('message', (topic, payload) => {
+        let d;
+        try { d = JSON.parse(payload.toString()); } catch { return; }
+        if (!d || !d.from || !d.msg) return;
+        const cid = String(d.from).slice(0, 40);
+        const key = 'relay' + i + ':' + cid;
+        this.relayConns ??= new Map();
+        let conn = this.relayConns.get(key);
+        if (!conn) {
+          conn = {
+            kind: 'relay', open: true, cid,
+            send: (obj) => client.publish(base + '/c/' + cid, JSON.stringify(obj), { qos: 1 }),
+            close() {},
+          };
+          this.relayConns.set(key, conn);
+        }
+        if (d.msg.t === 'hello') d.msg.clientId = cid;
+        this._onClientData(conn, d.msg);
+      });
+      return client;
     });
   }
 
@@ -152,8 +219,10 @@ export class HostSession extends BaseSession {
 
   close() {
     clearInterval(this.timer);
+    clearInterval(this.aliveTimer);
     this.worker?.terminate();
     this.peer?.destroy();
+    this.relays?.forEach((c) => c.end(true));
   }
 }
 
@@ -163,40 +232,98 @@ export class GuestSession extends BaseSession {
     this.code = code.toUpperCase();
     this.name = name;
     this.closed = false;
-    if (typeof Peer === 'undefined') { this.h.onStatus('PeerJS を読み込めませんでした（ネット接続を確認）', 'err'); return; }
-    this.peer = new Peer(PEER_OPTS);
-    this.peer.on('open', () => this._connect());
-    this.peer.on('error', (e) => {
-      if (e.type === 'peer-unavailable') this.h.onStatus(`ルーム ${this.code} が見つかりません（コードを確認 / ホストが開いているか確認）`, 'err');
-      else this.h.onStatus('通信エラー: ' + e.type, 'err');
-    });
-    this.peer.on('disconnected', () => { if (!this.closed) setTimeout(() => !this.peer.destroyed && this.peer.reconnect(), 1500); });
+    this.active = null; // 実際に使う経路 {kind, send}
+    this.gotState = false;
+    this.h.onStatus(`ルーム ${this.code} に接続中…`, 'wait');
+    this._startP2P();
+    this._startRelays();
+    this.notFoundTimer = setTimeout(() => {
+      if (!this.gotState && !this.closed) this.h.onStatus(`ルーム ${this.code} に接続できません（コードが正しいか、ホストがページを開いたままか確認してください）`, 'err');
+    }, 15000);
+    this.pingTimer = setInterval(() => { if (this.active?.kind === 'relay') this.active.send({ t: 'ping' }); }, 5000);
   }
 
-  _connect() {
-    this.h.onStatus(`ルーム ${this.code} に接続中…`, 'wait');
-    const conn = this.peer.connect(PEER_PREFIX + this.code, { reliable: true });
-    this.conn = conn;
-    conn.on('open', () => {
-      this.h.onStatus(`ルーム ${this.code} に接続しました`, 'ok', this.code);
-      conn.send({ t: 'hello', clientId: this.clientId, name: this.name });
-    });
-    conn.on('data', (msg) => {
-      if (msg.t === 'state') this.h.onState(msg.snap, Date.now() - msg.snap.now);
-      else if (msg.t === 'error') this.h.onError(msg.msg);
-    });
-    conn.on('close', () => {
-      if (this.closed) return;
-      this.h.onStatus('ホストとの接続が切れました。再接続を試みています…', 'err');
-      setTimeout(() => { if (!this.closed && this.peer && !this.peer.destroyed) this._connect(); }, 3000);
+  _onIncoming(ch, msg) {
+    if (this.closed || !msg) return;
+    if (!this.active) {
+      if (msg.t !== 'state') return;
+      this.active = ch;
+      // 選ばれた経路でホストに知らせる（ホストはこの経路で返信するようになる）
+      ch.send({ t: 'ping' });
+      this.h.onStatus(`ルーム ${this.code} に接続しました（${ch.kind === 'p2p' ? 'P2P' : '中継サーバ経由'}）`, 'ok', this.code);
+    }
+    if (ch !== this.active) return;
+    if (msg.t === 'state') { this.gotState = true; this.h.onState(msg.snap, Date.now() - msg.snap.now); }
+    else if (msg.t === 'error') this.h.onError(msg.msg);
+  }
+
+  _lost(ch) {
+    if (this.closed || this.active !== ch) return;
+    this.active = null;
+    this.h.onStatus('ホストとの接続が切れました。再接続中…', 'err');
+    // 生きている経路で改めて hello
+    for (const c of this.channels()) if (c !== ch) c.hello();
+  }
+
+  channels() { return [this.p2p, ...(this.relayChs || [])].filter(Boolean); }
+
+  _startP2P() {
+    if (typeof Peer === 'undefined') return;
+    const peer = new Peer(PEER_OPTS);
+    this.peer = peer;
+    const ch = { kind: 'p2p', conn: null };
+    ch.send = (m) => { if (ch.conn?.open) ch.conn.send(m); };
+    ch.hello = () => {
+      if (this.closed || peer.destroyed) return;
+      const conn = peer.connect(PEER_PREFIX + this.code, { reliable: true });
+      ch.conn = conn;
+      conn.on('open', () => conn.send({ t: 'hello', clientId: this.clientId, name: this.name }));
+      conn.on('data', (msg) => this._onIncoming(ch, msg));
+      conn.on('close', () => {
+        this._lost(ch);
+        setTimeout(() => { if (!this.closed && (!this.active || this.active === ch)) ch.hello(); }, 3000);
+      });
+    };
+    this.p2p = ch;
+    peer.on('open', () => ch.hello());
+    peer.on('error', (e) => console.warn('peer', e.type));
+    peer.on('disconnected', () => { if (!this.closed) setTimeout(() => !peer.destroyed && peer.reconnect(), 2000); });
+  }
+
+  _startRelays() {
+    if (typeof mqtt === 'undefined') return;
+    const base = RELAY_TOPIC + this.code;
+    this.relayChs = RELAYS.map((r, i) => {
+      const client = mqtt.connect(r.url, { ...r.opts, clientId: 'g' + this.clientId + i + Math.random().toString(36).slice(2, 6), reconnectPeriod: 3000, connectTimeout: 8000 });
+      const ch = { kind: 'relay', client };
+      ch.send = (m) => client.publish(base + '/h', JSON.stringify({ from: this.clientId, msg: m }), { qos: 1 });
+      ch.hello = () => { if (client.connected) ch.send({ t: 'hello', clientId: this.clientId, name: this.name }); };
+      client.on('connect', () => {
+        client.subscribe(base + '/c/' + this.clientId, { qos: 1 }, () => {
+          if (!this.active || this.active === ch) ch.hello();
+        });
+      });
+      client.on('message', (topic, payload) => {
+        let msg;
+        try { msg = JSON.parse(payload.toString()); } catch { return; }
+        this._onIncoming(ch, msg);
+      });
+      client.on('close', () => this._lost(ch));
+      client.on('error', (e) => console.warn('relay', r.url, e.message));
+      return ch;
     });
   }
 
   send(msg) {
-    if (this.conn?.open) this.conn.send({ ...msg, name: msg.name ?? this.name });
+    if (this.active) this.active.send({ ...msg, name: msg.name ?? this.name });
     else this.h.onError('未接続です');
   }
-  close() { this.closed = true; this.peer?.destroy(); }
+  close() {
+    this.closed = true;
+    clearTimeout(this.notFoundTimer); clearInterval(this.pingTimer);
+    this.peer?.destroy();
+    this.relayChs?.forEach((c) => c.client.end(true));
+  }
 }
 
 export class HttpSession extends BaseSession {
