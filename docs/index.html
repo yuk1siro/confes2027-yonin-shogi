@@ -1,0 +1,140 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>四人将棋ダブルス オンライン対戦</title>
+<meta name="description" content="中国地区高専コンピュータフェスティバル2027 競技部門「四人将棋（ダブルス）」の練習用オンライン対戦サイト">
+<link rel="stylesheet" href="css/style.css">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpath d='M16 2 26 7 29 30H3L6 7Z' fill='%23e8c98a' stroke='%23553' stroke-width='2'/%3E%3Ctext x='16' y='24' font-size='14' text-anchor='middle' fill='%23222'%3E王%3C/text%3E%3C/svg%3E">
+<script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
+</head>
+<body>
+<header class="topbar">
+  <a href="./" class="brand">四人将棋<span>ダブルス</span></a>
+  <div id="status" class="status"></div>
+</header>
+
+<!-- ホーム -->
+<main id="home" class="home">
+  <section class="hero">
+    <h1>四人将棋（ダブルス）オンライン対戦</h1>
+    <p>中国地区高専コンピュータフェスティバル2027 競技部門ルールで、人間とアルゴリズムがペアを組んで戦う練習用サイトです。</p>
+  </section>
+
+  <section class="card">
+    <label class="field">あなたの名前
+      <input id="nameInput" maxlength="20" placeholder="ゲスト">
+    </label>
+  </section>
+
+  <div class="modes">
+    <section class="card">
+      <h2>ルームを作る</h2>
+      <p>オンライン対戦の部屋を作り、コード（URL）を相手に送ります。北・東のアルゴリズム席は最初から AI です。</p>
+      <button id="btnHost" class="primary">ルームを作成</button>
+    </section>
+    <section class="card">
+      <h2>ルームに入る</h2>
+      <p>相手から受け取ったルームコードを入力します。</p>
+      <div class="row">
+        <input id="codeInput" maxlength="5" placeholder="コード (例 AB3CD)" class="code">
+        <button id="btnJoin" class="primary">参加</button>
+      </div>
+    </section>
+    <section class="card">
+      <h2>ひとりで練習</h2>
+      <p>ネット接続なしで、この端末だけで遊びます（AI 対戦・ひとりで複数席も可）。</p>
+      <button id="btnLocal">ローカル対局</button>
+    </section>
+    <section class="card" id="lanCard" hidden>
+      <h2>LAN サーバ</h2>
+      <p>このページは LAN サーバから配信されています。サーバ上の対局に参加します（外部ソルバーも HTTP で接続可能）。</p>
+      <button id="btnLan" class="primary">LAN 対局に参加</button>
+    </section>
+  </div>
+
+  <section class="card rules">
+    <h2>ルール早見表</h2>
+    <ul>
+      <li>9×9 盤。向かい合う <b>南・北 = 先手チーム</b>、<b>西・東 = 後手チーム</b>。南・西が人間、北・東がアルゴリズム。</li>
+      <li>各自 王・金2・銀2・飛・歩3。駒の動きは通常の将棋と同じ（自分の前方へ進む）。</li>
+      <li>手番は <b>南→西→北→東</b>。ただし <b>王手がかかった対局者に手番が移る</b>（複数なら指した人から時計回りで先の人）。</li>
+      <li>奥3段で成れる（歩が最奥段へ進むときは必ず成る）。取った駒は自分の持ち駒（ペアで共有しない）。</li>
+      <li>禁じ手: 王手放置・二歩（自分の歩のみ）・最奥段への歩打ち・味方の駒を取る。打ち歩詰め・千日手は OK。</li>
+      <li>誰か1人が詰んだら終局、詰んだ人の相手チームの勝ち。合法手がない（王手なし）ときはパス。</li>
+      <li>25分で決着しなければ点数判定（歩1 銀5 金6 と・成銀6 飛10 竜12、持ち駒は成る前、王は0）。同点は後手チームの勝ち。</li>
+      <li>持ち時間: 人間 1局10分（切れたら1手5秒）、アルゴリズム 1手10秒。時間切れはパス。</li>
+    </ul>
+  </section>
+  <footer class="foot">非公式の練習用サイトです。 <a href="https://github.com/" id="repoLink" target="_blank" rel="noopener">ソースコード</a></footer>
+</main>
+
+<!-- 対局画面 -->
+<main id="room" class="room" hidden>
+  <div class="table-wrap">
+    <div class="table" id="table">
+      <div class="hand-slot top" id="slot-top"></div>
+      <div class="hand-slot left" id="slot-left"></div>
+      <div class="board-wrap">
+        <div class="labels-top" id="labelsTop"></div>
+        <div class="board" id="board"></div>
+        <div class="labels-right" id="labelsRight"></div>
+        <div class="overlay" id="overlay" hidden></div>
+      </div>
+      <div class="hand-slot right" id="slot-right"></div>
+      <div class="hand-slot bottom" id="slot-bottom"></div>
+    </div>
+  </div>
+
+  <aside class="side">
+    <section class="panel" id="roomPanel">
+      <div class="room-code" id="roomCodeBox" hidden>
+        <div>ルームコード <b id="roomCode"></b></div>
+        <button id="btnCopy" class="small">招待リンクをコピー</button>
+      </div>
+      <div class="turn-info" id="turnInfo"></div>
+      <div class="scores" id="scores"></div>
+      <div class="game-clock" id="gameClock"></div>
+    </section>
+
+    <section class="panel">
+      <h3>座席</h3>
+      <div id="seats" class="seats"></div>
+      <div id="lobbyCtl" class="lobby-ctl"></div>
+    </section>
+
+    <section class="panel">
+      <div class="row between">
+        <h3>棋譜</h3>
+        <label class="small-check">視点
+          <select id="viewSelect">
+            <option value="auto">自動</option>
+            <option value="0">南</option><option value="1">西</option>
+            <option value="2">北</option><option value="3">東</option>
+          </select>
+        </label>
+      </div>
+      <ol id="log" class="log"></ol>
+      <div id="aiInfo" class="ai-info"></div>
+    </section>
+
+    <div class="row gap">
+      <button id="btnResign" class="danger small" hidden>投了</button>
+      <button id="btnLeave" class="small">ホームへ戻る</button>
+    </div>
+  </aside>
+</main>
+
+<dialog id="promoDialog" class="dialog">
+  <p>成りますか？</p>
+  <div class="row gap">
+    <button value="yes" class="primary" id="promoYes">成る</button>
+    <button value="no" id="promoNo">成らない</button>
+  </div>
+</dialog>
+
+<div id="toast" class="toast" hidden></div>
+<script type="module" src="js/app.js"></script>
+</body>
+</html>

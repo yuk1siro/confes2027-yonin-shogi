@@ -1,0 +1,209 @@
+// 対局ルーム（座席・持ち時間・進行）。ブラウザのホストと Node の LAN サーバの両方で使う。
+import { Game, SEAT_NAMES, moveFromJSON } from './engine.js';
+
+export const DEFAULT_CONFIG = {
+  timed: true,
+  humanBankMs: 10 * 60 * 1000, // 人間: 1局10分
+  humanByoMs: 5 * 1000,        // 使い切ったら1手5秒
+  aiMoveMs: 10 * 1000,         // アルゴリズム: 1手10秒
+  gameMs: 25 * 60 * 1000,      // 25分で点数判定
+  aiThinkMs: 3000,             // ホストのAIが実際に考える時間
+};
+
+// 座席の種類: 'open'(空席) / 'human'(誰かが着席) / 'ai'(ホストが動かすAI)
+export class Match {
+  constructor(opts = {}) {
+    this.config = { ...DEFAULT_CONFIG, ...(opts.config || {}) };
+    this.allowAI = opts.allowAI ?? true;
+    this.seats = [0, 1, 2, 3].map((i) => ({ kind: 'open', name: '', owner: null, role: i >= 2 ? 'アルゴリズム' : '人間' }));
+    this.clients = new Map(); // clientId -> {name, online}
+    this.phase = 'lobby';
+    this.game = null;
+    this.version = 0;
+    this.clock = null;
+    this.listeners = new Set();
+    this.message = '';
+  }
+
+  onChange(fn) { this.listeners.add(fn); return () => this.listeners.delete(fn); }
+  _changed() { this.version++; for (const fn of this.listeners) fn(this); }
+
+  setClient(id, name, online = true) {
+    const c = this.clients.get(id) || {};
+    this.clients.set(id, { name: name ?? c.name ?? '', online });
+    this._changed();
+  }
+
+  /** 要求の処理。admin = ホスト権限。エラー文字列 or null を返す */
+  handle(clientId, msg, admin = false) {
+    const now = Date.now();
+    switch (msg.t) {
+      case 'hello':
+        this.setClient(clientId, msg.name || 'ゲスト');
+        return null;
+      case 'sit': {
+        const s = this.seats[msg.seat];
+        if (!s) return '座席が不正です';
+        if (s.kind !== 'open' && !(s.kind === 'human' && s.owner === clientId)) return 'その席は埋まっています';
+        this.seats[msg.seat] = { ...s, kind: 'human', owner: clientId, name: msg.name || this.clients.get(clientId)?.name || 'プレイヤー' };
+        this._changed();
+        return null;
+      }
+      case 'leave': {
+        const s = this.seats[msg.seat];
+        if (!s) return '座席が不正です';
+        if (!admin && s.owner !== clientId) return '自分の席ではありません';
+        this.seats[msg.seat] = { ...s, kind: 'open', owner: null, name: '' };
+        this._changed();
+        return null;
+      }
+      case 'setSeat': {
+        if (!admin) return '権限がありません';
+        const s = this.seats[msg.seat];
+        if (!s) return '座席が不正です';
+        if (msg.kind === 'ai') {
+          if (!this.allowAI) return 'このサーバではAI席は使えません（solver クライアントを接続してください）';
+          this.seats[msg.seat] = { ...s, kind: 'ai', owner: null, name: 'AI' };
+        } else if (msg.kind === 'open') this.seats[msg.seat] = { ...s, kind: 'open', owner: null, name: '' };
+        else if (msg.kind === 'human') this.seats[msg.seat] = { ...s, kind: 'human', owner: msg.owner ?? clientId, name: msg.name || this.clients.get(msg.owner ?? clientId)?.name || 'プレイヤー' };
+        this._changed();
+        return null;
+      }
+      case 'config':
+        if (!admin) return '権限がありません';
+        if (this.phase === 'playing') return '対局中は変更できません';
+        this.config = { ...this.config, ...msg.config };
+        this._changed();
+        return null;
+      case 'start':
+        if (!admin) return '権限がありません';
+        if (this.seats.some((s) => s.kind === 'open')) return '空席があります（AI を割り当てるか着席してください）';
+        this.start(now);
+        return null;
+      case 'reset':
+        if (!admin) return '権限がありません';
+        this.phase = 'lobby'; this.game = null; this.clock = null; this.message = '';
+        this._changed();
+        return null;
+      case 'resign': {
+        if (this.phase !== 'playing') return '対局中ではありません';
+        const s = this.seats[msg.seat];
+        if (!s || (s.owner !== clientId && !admin)) return '自分の席ではありません';
+        this.game._end(msg.seat, '投了');
+        this._finish();
+        return null;
+      }
+      case 'move': {
+        if (this.phase !== 'playing') return '対局中ではありません';
+        const seat = msg.seat;
+        const s = this.seats[seat];
+        if (!s) return '座席が不正です';
+        const isAiSeat = s.kind === 'ai' && admin;
+        if (!isAiSeat && !(s.kind === 'human' && s.owner === clientId)) return '自分の席ではありません';
+        if (this.game.turn !== seat) return '手番ではありません';
+        if (msg.ply != null && msg.ply !== this.game.ply) return '局面が更新されています';
+        let m;
+        try { m = moveFromJSON(msg.move); } catch { return '指し手の形式が不正です'; }
+        const ok = this.game.play(m);
+        if (!ok) {
+          // ルール: 指せない手を返した場合はパス
+          if (s.kind !== 'human' || msg.passOnIllegal) { this._passCurrent('不正な手', now); return '不正な手のためパスになりました'; }
+          return '指せない手です';
+        }
+        this._afterTurn(seat, now);
+        return null;
+      }
+      default:
+        return '不明な要求です';
+    }
+  }
+
+  start(now = Date.now()) {
+    this.game = new Game();
+    this.phase = 'playing';
+    this.message = '';
+    const c = this.config;
+    this.clock = {
+      startAt: now,
+      gameDeadline: c.timed ? now + c.gameMs : null,
+      bank: [c.humanBankMs, c.humanBankMs, c.humanBankMs, c.humanBankMs],
+      turnStart: now,
+      deadline: null,
+    };
+    this._setDeadline(now);
+    this._changed();
+  }
+
+  _isHumanSeat(seat) { return this.seats[seat].role === '人間'; }
+
+  _setDeadline(now) {
+    const ck = this.clock, c = this.config;
+    ck.turnStart = now;
+    if (!c.timed || this.game.over) { ck.deadline = null; return; }
+    const seat = this.game.turn;
+    ck.deadline = this._isHumanSeat(seat) ? now + ck.bank[seat] + c.humanByoMs : now + c.aiMoveMs;
+  }
+
+  _consume(seat, now) {
+    if (!this.config.timed) return;
+    if (this._isHumanSeat(seat)) {
+      const used = now - this.clock.turnStart;
+      this.clock.bank[seat] = Math.max(0, this.clock.bank[seat] - used);
+    }
+  }
+
+  _afterTurn(seat, now) {
+    this._consume(seat, now);
+    if (this.game.over) { this._finish(); return; }
+    this._setDeadline(now);
+    this._changed();
+  }
+
+  _passCurrent(reason, now) {
+    const seat = this.game.turn;
+    this.game.pass(reason);
+    this._afterTurn(seat, now);
+  }
+
+  _finish() {
+    this.phase = 'ended';
+    if (this.clock) this.clock.deadline = null;
+    this._changed();
+  }
+
+  /** 定期的に呼ぶ（時間切れ判定） */
+  tick(now = Date.now()) {
+    if (this.phase !== 'playing' || !this.config.timed) return;
+    const ck = this.clock;
+    if (ck.gameDeadline && now >= ck.gameDeadline) {
+      this.game.endByScore();
+      this._finish();
+      return;
+    }
+    if (ck.deadline && now >= ck.deadline) {
+      const seat = this.game.turn;
+      if (this._isHumanSeat(seat)) this.clock.bank[seat] = 0;
+      this.game.pass('時間切れ');
+      if (this.game.over) { this._finish(); return; }
+      this._setDeadline(now);
+      this._changed();
+    }
+  }
+
+  snapshot() {
+    return {
+      v: this.version,
+      now: Date.now(),
+      phase: this.phase,
+      config: this.config,
+      allowAI: this.allowAI,
+      seats: this.seats.map((s) => ({ ...s, online: s.owner ? this.clients.get(s.owner)?.online ?? false : null })),
+      clients: [...this.clients.entries()].map(([id, c]) => ({ id, ...c })),
+      game: this.game ? this.game.toJSON() : null,
+      clock: this.clock,
+      message: this.message,
+    };
+  }
+}
+
+export { SEAT_NAMES };
