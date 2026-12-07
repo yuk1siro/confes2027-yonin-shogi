@@ -30,10 +30,39 @@ export function cleanIcon(c) {
   } else if ([...c].length > 2) return '';
   return c;
 }
+/** アイコン画像の最大サイズ（data URL の文字数）。クライアントは 96px の画像に縮小して送る */
+export const IMAGE_MAX = 16000;
+/** アイコン画像: base64 の data URL（webp / png / jpeg）のみ。それ以外は '' */
+export function cleanImage(c) {
+  return typeof c === 'string' && c.length <= IMAGE_MAX && /^data:image\/(?:webp|png|jpeg);base64,[A-Za-z0-9+/]+={0,2}$/.test(c) ? c : '';
+}
+/** 画像の ID（状態には画像そのものではなくこの ID だけを載せる） */
+export function cleanAvatarId(c) {
+  return typeof c === 'string' && /^[0-9a-z]{1,16}$/.test(c) ? c : '';
+}
+/**
+ * ログイン中のアカウント ID（Firebase の uid）。自己申告なので、表示する側が
+ * Firestore の bindings/{uid} で本人確認してから使う。不正なら ''
+ */
+export function cleanUid(u) {
+  return typeof u === 'string' && /^[A-Za-z0-9]{1,128}$/.test(u) ? u : '';
+}
+function hashStr(str) {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < str.length; i++) { h ^= str.charCodeAt(i); h = Math.imul(h, 0x01000193) >>> 0; }
+  return h.toString(36);
+}
 /** msg などから {color, icon} を取り出す。どちらも無ければ null（＝既存の値を使う） */
 function profileOf(msg) {
   if (!msg || (msg.color === undefined && msg.icon === undefined)) return null;
   return { color: cleanColor(msg.color), icon: cleanIcon(msg.icon) };
+}
+
+/** hello の色・アイコン・画像・アカウント（送ってこない古いクライアントは null = 既定） */
+function helloProfile(msg) {
+  const p = profileOf(msg);
+  if (!p && msg.image === undefined && msg.uid === undefined) return null;
+  return { ...(p || { color: '', icon: '' }), image: msg.image === undefined ? '' : msg.image, uid: msg.uid === undefined ? '' : msg.uid };
 }
 
 // 座席の種類: 'open'(空席) / 'human'(誰かが着席) / 'ai'(ホストが動かすAI)
@@ -47,8 +76,10 @@ export class Match {
     this.pending = null; // {seat, ply, move, count}
     // true: 接続が切れた人の席に別の人（再起動したクライアント等）が座れる（LAN サーバ用）
     this.takeOfflineSeats = opts.takeOfflineSeats ?? false;
-    this.seats = [0, 1, 2, 3].map((i) => ({ kind: 'open', name: '', color: '', icon: '', owner: null, role: i >= 2 ? 'アルゴリズム' : '人間' }));
-    this.clients = new Map(); // clientId -> {name, color, icon, online}
+    this.seats = [0, 1, 2, 3].map((i) => ({ kind: 'open', name: '', color: '', icon: '', avatar: '', owner: null, role: i >= 2 ? 'アルゴリズム' : '人間' }));
+    this.clients = new Map(); // clientId -> {name, color, icon, avatar, uid, online}
+    this.avatars = new Map(); // 画像 ID -> data URL
+    this.avatarV = 0;         // 画像が増減するたびに増える
     this.phase = 'lobby';
     this.game = null;
     this.version = 0;
@@ -60,20 +91,46 @@ export class Match {
   onChange(fn) { this.listeners.add(fn); return () => this.listeners.delete(fn); }
   _changed() { this.version++; for (const fn of this.listeners) fn(this); }
 
-  /** profile = {color, icon}。省略（undefined/null）なら今の値のまま */
+  /**
+   * profile = {color, icon, image?, uid?}。省略（undefined/null）なら今の値のまま。
+   * image は data URL（'' で画像なし、undefined なら今のまま）、uid はログイン中のアカウント ID
+   */
   setClient(id, name, online = true, profile = null) {
     const c = this.clients.get(id) || {};
     const p = profile ? { color: cleanColor(profile.color), icon: cleanIcon(profile.icon) } : { color: c.color || '', icon: c.icon || '' };
-    this.clients.set(id, { name: name ?? c.name ?? '', ...p, online });
+    let avatar = c.avatar || '';
+    if (profile && profile.image !== undefined) avatar = this._storeAvatar(cleanImage(profile.image));
+    const uid = profile && profile.uid !== undefined ? cleanUid(profile.uid) : (c.uid || '');
+    this.clients.set(id, { name: name ?? c.name ?? '', ...p, avatar, uid, online });
+    // 着席中の席の画像も更新
+    for (const s of this.seats) if (s.kind === 'human' && s.owner === id) s.avatar = avatar;
+    this._pruneAvatars();
     this._changed();
   }
+
+  _storeAvatar(img) {
+    if (!img) return '';
+    let id = hashStr(img);
+    // 別の画像と ID が衝突したら作り直す（他人の画像を上書きさせない）
+    while (this.avatars.has(id) && this.avatars.get(id) !== img) id = hashStr(id + img);
+    if (!this.avatars.has(id)) { this.avatars.set(id, img); this.avatarV++; }
+    return id;
+  }
+
+  _pruneAvatars() {
+    const used = new Set([...this.clients.values()].map((c) => c.avatar).concat(this.seats.map((s) => s.avatar)));
+    for (const id of [...this.avatars.keys()]) if (!used.has(id)) { this.avatars.delete(id); this.avatarV++; }
+  }
+
+  /** 画像 ID -> data URL（参加者に配る） */
+  avatarMap() { return Object.fromEntries(this.avatars); }
 
   /** 着席する人の色・アイコン（要求に含まれていればそれ、無ければ参加者情報から） */
   _seatProfile(owner, msg) {
     const p = profileOf(msg);
-    if (p) return p;
+    if (p) return { ...p, avatar: this.clients.get(owner)?.avatar || '' };
     const c = this.clients.get(owner);
-    return { color: cleanColor(c?.color), icon: cleanIcon(c?.icon) };
+    return { color: cleanColor(c?.color), icon: cleanIcon(c?.icon), avatar: c?.avatar || '' };
   }
 
   /** 要求の処理。admin = ホスト権限。エラー文字列 or null を返す */
@@ -81,8 +138,15 @@ export class Match {
     const now = Date.now();
     switch (msg.t) {
       case 'hello':
-        this.setClient(clientId, msg.name || 'ゲスト', true, profileOf(msg));
+        this.setClient(clientId, msg.name || 'ゲスト', true, helloProfile(msg));
         return null;
+      case 'profile': {
+        // 入室後のログイン／ログアウト（アカウント ID だけ更新）
+        const c = this.clients.get(clientId);
+        if (!c) return '先に hello を送ってください';
+        this.setClient(clientId, undefined, true, { color: c.color, icon: c.icon, uid: msg.uid === undefined ? '' : msg.uid });
+        return null;
+      }
       case 'sit': {
         const s = this.seats[msg.seat];
         if (!s) return '座席が不正です';
@@ -96,7 +160,7 @@ export class Match {
         const s = this.seats[msg.seat];
         if (!s) return '座席が不正です';
         if (!admin && s.owner !== clientId) return '自分の席ではありません';
-        this.seats[msg.seat] = { ...s, kind: 'open', owner: null, name: '', color: '', icon: '' };
+        this.seats[msg.seat] = { ...s, kind: 'open', owner: null, name: '', color: '', icon: '', avatar: '' };
         this._changed();
         return null;
       }
@@ -106,8 +170,8 @@ export class Match {
         if (!s) return '座席が不正です';
         if (msg.kind === 'ai') {
           if (!this.allowAI) return 'このサーバではAI席は使えません（solver クライアントを接続してください）';
-          this.seats[msg.seat] = { ...s, kind: 'ai', owner: null, name: 'AI', color: '', icon: '' };
-        } else if (msg.kind === 'open') this.seats[msg.seat] = { ...s, kind: 'open', owner: null, name: '', color: '', icon: '' };
+          this.seats[msg.seat] = { ...s, kind: 'ai', owner: null, name: 'AI', color: '', icon: '', avatar: '' };
+        } else if (msg.kind === 'open') this.seats[msg.seat] = { ...s, kind: 'open', owner: null, name: '', color: '', icon: '', avatar: '' };
         else if (msg.kind === 'human') this.seats[msg.seat] = { ...s, kind: 'human', owner: msg.owner ?? clientId, name: msg.name || this.clients.get(msg.owner ?? clientId)?.name || 'プレイヤー', ...this._seatProfile(msg.owner ?? clientId, msg), engine: String(msg.engine || '').slice(0, 20) };
         this._changed();
         return null;
@@ -270,7 +334,7 @@ export class Match {
   serialize() {
     return {
       config: this.config, allowAI: this.allowAI, seats: this.seats, phase: this.phase,
-      clients: [...this.clients.entries()], game: this.game ? this.game.toJSON() : null,
+      clients: [...this.clients.entries()], avatars: [...this.avatars.entries()], game: this.game ? this.game.toJSON() : null,
       clock: this.clock, version: this.version,
     };
   }
@@ -279,6 +343,7 @@ export class Match {
     const m = new Match({ allowAI: d.allowAI, config: d.config });
     m.seats = d.seats.map((s) => ({ ...s }));
     for (const [id, c] of d.clients || []) m.clients.set(id, { ...c, online: false });
+    for (const [id, img] of d.avatars || []) if (cleanAvatarId(id) && cleanImage(img)) m.avatars.set(id, img);
     m.phase = d.phase;
     m.game = d.game ? Game.fromJSON(d.game) : null;
     if (m.phase !== 'lobby' && !m.game) m.phase = 'lobby';
@@ -296,6 +361,7 @@ export class Match {
       allowAI: this.allowAI,
       seats: this.seats.map((s) => ({ ...s, online: s.owner ? this.clients.get(s.owner)?.online ?? false : null })),
       clients: [...this.clients.entries()].map(([id, c]) => ({ id, ...c })),
+      avV: this.avatarV, // 画像が変わったら増える（画像そのものは avatarMap() で別に配る）
       game: this.game ? this.game.toJSON() : null,
       clock: this.clock,
       // 送り直しの回数だけ公開（指し手の中身は締切まで秘密）

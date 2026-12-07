@@ -7,11 +7,13 @@
 //  - ホスト⇔参加者で 4 秒ごとに ping/pong。12 秒応答がなければ切断とみなし、全経路で再接続
 //  - ホストの時計はワーカー上のタイマーで回す（タブが裏に回ってもタイマーが間引かれない）
 //  - ホストがページを再読込しても、同じタブなら同じルームコード・同じ局面で再開できる
-import { Match, cleanColor, cleanIcon } from './match.js?v=7';
-import { AutoPlayer } from './player-ai.js?v=7';
+import { Match, cleanColor, cleanIcon, cleanImage, cleanUid } from './match.js?v=8';
+import { AutoPlayer } from './player-ai.js?v=8';
 
-/** 自分の名前の色・アイコン {color, icon}（未設定は ''） */
+/** 自分の名前の色・アイコン {color, icon}（未設定は ''）。すべての要求に付ける */
 const cleanProfile = (p) => ({ color: cleanColor(p?.color), icon: cleanIcon(p?.icon) });
+/** hello のときだけ送る情報 {image, uid}（画像は大きいので毎回は送らない） */
+const cleanExtra = (e) => ({ image: cleanImage(e?.image), uid: cleanUid(e?.uid) });
 
 const PEER_PREFIX = 'confes27-yonin-shogi-';
 const CODE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
@@ -96,7 +98,7 @@ function steadyInterval(fn, ms) {
 
 class BaseSession {
   constructor(handlers) {
-    this.h = handlers; // {onState(snap, offsetMs), onStatus(text, kind, code), onError(text), onAiInfo, onConn(info)}
+    this.h = handlers; // {onState(snap, offsetMs), onStatus(text, kind, code), onError(text), onAiInfo, onConn(info), onAvatars(map)}
     this.clientId = getClientId();
     this.isHost = false;
     this.code = null;
@@ -109,9 +111,10 @@ export class HostSession extends BaseSession {
    * @param online オンラインルームなら true
    * @param resume savedHostRoom() の内容（ページ再読込からの再開）
    */
-  constructor(handlers, { online, name, profile = null, resume = null }) {
+  constructor(handlers, { online, name, profile = null, extra = null, resume = null }) {
     super(handlers);
     this.profile = cleanProfile(profile);
+    this.extra = cleanExtra(extra);
     this.isHost = true;
     this.online = online;
     this.name = name;
@@ -123,10 +126,10 @@ export class HostSession extends BaseSession {
       this.match = Match.restore(resume.match);
       this.code = resume.code || null;
       for (const [k, v] of resume.keys || []) this.keys.set(k, v);
-      this.match.setClient(this.clientId, name, true, this.profile);
+      this.match.setClient(this.clientId, name, true, { ...this.profile, ...this.extra });
     } else {
       this.match = new Match({ allowAI: true });
-      this.match.setClient(this.clientId, name, true, this.profile);
+      this.match.setClient(this.clientId, name, true, { ...this.profile, ...this.extra });
     }
     this.match.onChange(() => this._schedule());
     this.stopTick = steadyInterval(() => this.match.tick(), 200);
@@ -151,6 +154,18 @@ export class HostSession extends BaseSession {
     if (err) this.h.onError(err);
   }
 
+  /** ログイン状態が変わったとき */
+  setExtra(extra) { this.extra = cleanExtra({ ...this.extra, ...extra }); this.send({ t: 'profile', uid: this.extra.uid }); }
+
+  /** 画像（変わったときだけ）→ 状態 の順に送る */
+  _sendState(conn, snap = this.match.snapshot()) {
+    if (conn.avV !== this.match.avatarV) {
+      conn.avV = this.match.avatarV;
+      this._sendTo(conn, { t: 'avatars', map: this.match.avatarMap() });
+    }
+    this._sendTo(conn, { t: 'state', snap });
+  }
+
   _schedule() {
     if (this._pending || this.closed) return;
     this._pending = true;
@@ -159,7 +174,8 @@ export class HostSession extends BaseSession {
       if (this.closed) return;
       const snap = this.match.snapshot();
       this.h.onState(snap, 0);
-      for (const conn of this.conns.values()) this._sendTo(conn, { t: 'state', snap });
+      if (this._avV !== this.match.avatarV) { this._avV = this.match.avatarV; this.h.onAvatars?.(this.match.avatarMap()); }
+      for (const conn of this.conns.values()) this._sendState(conn, snap);
       this._driveAI(snap);
       this._save();
     });
@@ -234,16 +250,17 @@ export class HostSession extends BaseSession {
     if (cur !== conn) {
       if (cur && cur.kind === 'p2p' && conn.kind === 'p2p') try { cur.close(); } catch {}
       this.conns.set(conn.cid, conn);
-      if (msg.t !== 'hello') { this.match.setClient(conn.cid, undefined, true); this._sendTo(conn, { t: 'state', snap: this.match.snapshot() }); }
+      if (msg.t !== 'hello') { this.match.setClient(conn.cid, undefined, true); this._sendState(conn); }
     } else if (this.match.clients.get(conn.cid)?.online === false) this.match.setClient(conn.cid, undefined, true);
     if (msg.t === 'hello') {
       // color / icon を送らない古いクライアントは null（既定の色・アイコンなし）。値の検証は Match 側
-      this.match.setClient(conn.cid, String(msg.name || 'ゲスト').slice(0, 20), true, (msg.color !== undefined || msg.icon !== undefined) ? { color: msg.color, icon: msg.icon } : null);
-      this._sendTo(conn, { t: 'state', snap: this.match.snapshot() });
+      const hasProfile = ['color', 'icon', 'image', 'uid'].some((k) => msg[k] !== undefined);
+      this.match.setClient(conn.cid, String(msg.name || 'ゲスト').slice(0, 20), true, hasProfile ? { color: msg.color, icon: msg.icon, image: msg.image ?? '', uid: msg.uid ?? '' } : null);
+      this._sendState(conn);
       return;
     }
     if (msg.t === 'ping') { this._sendTo(conn, { t: 'pong', v: this.match.version }); return; }
-    if (msg.t === 'sync') { this._sendTo(conn, { t: 'state', snap: this.match.snapshot() }); return; }
+    if (msg.t === 'sync') { this._sendState(conn); return; }
     if (msg.name) msg.name = String(msg.name).slice(0, 20);
     if (msg.engine) msg.engine = String(msg.engine).slice(0, 20);
     let err;
@@ -338,11 +355,12 @@ export class HostSession extends BaseSession {
 }
 
 export class GuestSession extends BaseSession {
-  constructor(handlers, { code, name, profile = null }) {
+  constructor(handlers, { code, name, profile = null, extra = null }) {
     super(handlers);
     this.code = code.toUpperCase();
     this.name = name;
     this.profile = cleanProfile(profile);
+    this.extra = cleanExtra(extra);
     this.key = getClientKey();
     this.closed = false;
     this.active = null; // 実際に使う経路 {kind, send, hello}
@@ -393,7 +411,8 @@ export class GuestSession extends BaseSession {
       if (!validSnap(msg.snap)) return;
       this.gotState = true;
       this.h.onState(msg.snap, Date.now() - msg.snap.now);
-    } else if (msg.t === 'error') this.h.onError(String(msg.msg || 'エラー').slice(0, 80));
+    } else if (msg.t === 'avatars') { if (msg.map && typeof msg.map === 'object') this.h.onAvatars?.(msg.map); }
+    else if (msg.t === 'error') this.h.onError(String(msg.msg || 'エラー').slice(0, 80));
     else if (msg.t === 'pong' && this.lastV != null && msg.v !== this.lastV) ch.send({ t: 'sync' });
     else if (msg.t === 'closed') { this.h.onStatus('ホストがルームを閉じました', 'err'); }
     if (msg.t === 'state') this.lastV = msg.snap.v;
@@ -418,13 +437,13 @@ export class GuestSession extends BaseSession {
     ch.hello = (fresh = false) => {
       if (this.closed || peer.destroyed || peer.disconnected || !peer.open) return;
       if (ch.conn && !fresh && (ch.conn.open || Date.now() - ch.connAt < 8000)) {
-        if (ch.conn.open) ch.conn.send({ t: 'hello', clientId: this.clientId, key: this.key, name: this.name, ...this.profile });
+        if (ch.conn.open) ch.conn.send({ t: 'hello', clientId: this.clientId, key: this.key, name: this.name, ...this.profile, ...this.extra });
         return;
       }
       try { ch.conn?.close(); } catch {}
       const conn = peer.connect(PEER_PREFIX + this.code, { reliable: true });
       ch.conn = conn; ch.connAt = Date.now();
-      conn.on('open', () => conn.send({ t: 'hello', clientId: this.clientId, key: this.key, name: this.name, ...this.profile }));
+      conn.on('open', () => conn.send({ t: 'hello', clientId: this.clientId, key: this.key, name: this.name, ...this.profile, ...this.extra }));
       conn.on('data', (msg) => { if (ch.conn === conn) this._onIncoming(ch, msg); });
       conn.on('close', () => { if (ch.conn === conn) { ch.conn = null; this._lost(ch); } });
       conn.on('error', (e) => console.warn('conn', e));
@@ -446,7 +465,7 @@ export class GuestSession extends BaseSession {
       const client = mqtt.connect(r.url, { ...r.opts, clientId: 'g' + this.clientId + i + rand(4), reconnectPeriod: 3000, connectTimeout: 8000, keepalive: 20 });
       const ch = { kind: 'relay', client };
       ch.send = (m) => { if (client.connected) client.publish(base + '/h', JSON.stringify({ from: this.clientId, key: this.key, msg: m }), { qos: 1 }); };
-      ch.hello = () => ch.send({ t: 'hello', clientId: this.clientId, key: this.key, name: this.name, ...this.profile });
+      ch.hello = () => ch.send({ t: 'hello', clientId: this.clientId, key: this.key, name: this.name, ...this.profile, ...this.extra });
       client.on('connect', () => {
         client.subscribe(base + '/c/' + this.clientId, { qos: 1 }, () => {
           if (!this.active || this.active === ch) ch.hello();
@@ -467,6 +486,7 @@ export class GuestSession extends BaseSession {
     if (this.active) this.active.send({ ...this.profile, ...msg, name: msg.name ?? this.name });
     else this.h.onError('接続が切れています。再接続を待ってください');
   }
+  setExtra(extra) { this.extra = cleanExtra({ ...this.extra, ...extra }); if (this.active) this.send({ t: 'profile', uid: this.extra.uid }); }
   close() {
     this.closed = true;
     clearTimeout(this.notFoundTimer); clearInterval(this.pingTimer);
@@ -485,16 +505,18 @@ function validSnap(s) {
 }
 
 export class HttpSession extends BaseSession {
-  constructor(handlers, { base = '', name, profile = null }) {
+  constructor(handlers, { base = '', name, profile = null, extra = null }) {
     super(handlers);
     this.base = base;
     this.name = name;
     this.profile = cleanProfile(profile);
+    this.extra = cleanExtra(extra);
+    this.avV = -1;
     this.isHost = true; // LAN サーバでは全員が管理操作可能
     this.lastV = -1;
     this.failures = 0;
     this.inFlight = false;
-    this.post({ t: 'hello', name });
+    this.post({ t: 'hello', name, ...this.extra });
     this.h.onStatus('LAN サーバ', 'ok');
     this.timer = setInterval(() => this.poll(), 400);
     this.poll();
@@ -508,6 +530,7 @@ export class HttpSession extends BaseSession {
       const r = await fetch(this.base + '/api/state?clientId=' + encodeURIComponent(this.clientId), { cache: 'no-store', signal: ac.signal });
       const snap = await r.json();
       if (this.failures) { this.failures = 0; this.h.onStatus('LAN サーバ', 'ok'); }
+      if (snap.avV != null && snap.avV !== this.avV) this.fetchAvatars(snap.avV);
       if (snap.v !== this.lastV) { this.lastV = snap.v; this.h.onState(snap, Date.now() - snap.now); }
     } catch {
       if (++this.failures === 3) this.h.onStatus('LAN サーバに接続できません。再試行しています…', 'err');
@@ -525,6 +548,17 @@ export class HttpSession extends BaseSession {
       this.poll();
     } catch { this.h.onError('送信に失敗しました'); }
   }
+  async fetchAvatars(v) {
+    if (this.avFetching) return;
+    this.avFetching = true;
+    try {
+      const r = await fetch(this.base + '/api/avatars', { cache: 'no-store' });
+      const map = await r.json();
+      this.avV = v;
+      if (map && typeof map === 'object') this.h.onAvatars?.(map);
+    } catch { /* 次のポーリングで再試行 */ } finally { this.avFetching = false; }
+  }
   send(msg) { this.queue = (this.queue || Promise.resolve()).then(() => this.post(msg)); }
+  setExtra(extra) { this.extra = cleanExtra({ ...this.extra, ...extra }); this.send({ t: 'profile', uid: this.extra.uid }); }
   close() { clearInterval(this.timer); }
 }

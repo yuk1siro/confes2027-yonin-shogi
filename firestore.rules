@@ -1,0 +1,43 @@
+rules_version = '2';
+// 四人将棋ダブルス 練習サイトの Firestore ルール（Firebase コンソールの「ルール」に貼る）
+//
+// 詐称対策の考え方:
+//   - レートや勝ち数は保存しない（書き込める場所がない）。各ブラウザが reports から計算する
+//   - reports は「自分の報告」だけを、1対局につき1回だけ作れる。書き換え・削除は不可
+//   - 対局が数えられるのは、両チームのログイン済みプレイヤー全員の報告が一致したときだけ（docs/js/rating.js）
+//   - bindings はルーム内の参加者（clientId）とアカウントの対応。本人しか書けない
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    match /bindings/{uid} {
+      allow read: if request.auth != null;
+      allow create, update: if request.auth != null
+        && request.auth.uid == uid
+        && request.resource.data.keys().hasOnly(['clientId', 'name', 'at'])
+        && request.resource.data.clientId is string
+        && request.resource.data.clientId.size() <= 40
+        && request.resource.data.name is string
+        && request.resource.data.name.size() <= 20
+        && request.resource.data.at == request.time;
+      allow delete: if false;
+    }
+
+    match /reports/{id} {
+      allow read: if request.auth != null;
+      allow create: if request.auth != null
+        && request.resource.data.keys().hasOnly(['matchKey', 'uid', 'players', 'winnerTeam', 'at'])
+        && request.resource.data.uid == request.auth.uid
+        && request.resource.data.matchKey is string
+        && request.resource.data.matchKey.matches('^[A-Za-z0-9-]{1,60}$')
+        && id == request.resource.data.matchKey + '_' + request.auth.uid
+        && request.resource.data.winnerTeam in [0, 1]
+        && request.resource.data.players is list
+        && request.resource.data.players.size() >= 2
+        && request.resource.data.players.size() <= 4
+        && ((request.auth.uid + ':0') in request.resource.data.players
+            || (request.auth.uid + ':1') in request.resource.data.players)
+        && request.resource.data.at == request.time;
+      allow update, delete: if false;
+    }
+  }
+}

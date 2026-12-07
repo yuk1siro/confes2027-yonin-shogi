@@ -8,6 +8,7 @@
 //   POST /api/cmd   {clientId, msg}       → msg = {t:'sit',seat,name} / {t:'leave',seat} / {t:'setSeat',seat,kind}
 //                                           / {t:'config',config} / {t:'start'} / {t:'reset'} / {t:'resign',seat}
 //                                           / {t:'move',seat,ply,move}
+//   GET  /api/avatars                   → 参加者のアイコン画像 {ID: data URL}（state の avV が変わったら取り直す）
 //   GET  /api/turn?clientId=..&seat=N    → 自分の手番なら {myTurn:true, seat, ply, timeLeftMs, board, hands, legalMoves, ...}
 //                                           （サイトの「自作AI（HTTP）」に POST される本文と同じ形）、違えば {myTurn:false, phase}
 //   POST /api/move  {clientId, seat, ply, move, final?}  （cmd の move の省略形）
@@ -73,6 +74,10 @@ const server = http.createServer(async (req, res) => {
     if (url.pathname === '/api/state') {
       touch(url.searchParams.get('clientId'));
       return send(res, 200, match.snapshot());
+    }
+    if (url.pathname === '/api/avatars') {
+      // 参加者のアイコン画像（ID -> data URL）。/api/state の avV が変わったら取り直す
+      return send(res, 200, match.avatarMap());
     }
     if (url.pathname === '/api/turn') {
       const clientId = url.searchParams.get('clientId');

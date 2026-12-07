@@ -3,9 +3,11 @@ import {
   Position, SEAT_NAMES, TEAM_NAMES, PIECE_NAMES, HAND_TYPES, rot, team,
   mFrom, mTo, mPromo, mDrop, isDrop, sqFile, KING,
 } from './engine.js';
-import { HostSession, GuestSession, HttpSession, savedHostRoom, clearSavedHostRoom } from './net.js?v=7';
-import { AutoPlayer, buildRequest, callHttpAI } from './player-ai.js?v=7';
-import { NAME_COLORS, NAME_ICONS, cleanColor, cleanIcon } from './match.js?v=7';
+import { HostSession, GuestSession, HttpSession, savedHostRoom, clearSavedHostRoom, getClientId } from './net.js?v=8';
+import { AutoPlayer, buildRequest, callHttpAI } from './player-ai.js?v=8';
+import { NAME_COLORS, NAME_ICONS, cleanColor, cleanIcon, cleanImage, cleanAvatarId, cleanUid } from './match.js?v=8';
+import { accountEnabled, currentUser, onUserChange, initAccount, signIn, signOut, bindClient, verifyClient, reportResult, loadRatings } from './account.js?v=8';
+import { INITIAL_RATING } from './rating.js?v=8';
 
 const $ = (id) => document.getElementById(id);
 const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
@@ -52,28 +54,100 @@ const playerName = () => {
   return n;
 };
 
-// ---------- 名前の色・アイコン ----------
-const style = (() => { const j = readJSON('playerStyle'); return { color: cleanColor(j.color), icon: cleanIcon(j.icon) }; })();
+// ---------- 名前の色・アイコン・画像 ----------
+const style = (() => {
+  const j = readJSON('playerStyle');
+  return { color: cleanColor(j.color), icon: cleanIcon(j.icon), image: cleanImage(j.image) };
+})();
+/** すべての要求に付ける情報 */
 const playerProfile = () => ({ color: style.color, icon: style.icon });
+/** 入室時（hello）だけ送る情報 */
+const playerExtra = () => ({ image: style.image, uid: currentUser()?.uid || '' });
 const COLOR_NAMES = ['赤', '橙', '黄', '緑', '青緑', '青', '藍', '紫', '桃', '茶'];
+const avatarCache = new Map(); // 画像 ID -> data URL（ルームの参加者のもの）
+
+/** ルームから届いた画像一覧。ID と画像の形式を検証してから保持する */
+function setAvatars(map) {
+  avatarCache.clear();
+  for (const [id, img] of Object.entries(map || {})) {
+    if (cleanAvatarId(id) && cleanImage(img)) avatarCache.set(id, img);
+  }
+  if (snap) onSnapshot();
+}
 
 /**
- * 色・アイコン付きの名前。値は他の参加者から届くので、ここでも検証してから
- * textContent と CSS 変数だけで表示する（HTML として解釈させない）
+ * 丸いアバター。画像 > 絵文字アイコン > 名前の1文字目。
+ * 値は他の参加者から届くので、ここでも検証してから textContent・img の data URL・CSS 変数だけで表示する
+ * p = {name, color, icon, avatar(画像 ID) | image(data URL)}、size = 's' | 'm' | 'l'
  */
-function nameEl(name, color, icon, tag = 'span') {
-  const w = el(tag, 'pname');
-  const ic = cleanIcon(icon), c = cleanColor(color);
-  if (ic) w.appendChild(el('span', 'picon', ic));
-  const t = el('span', 'ptext', String(name ?? ''));
+function avatarEl(p, size = 'm') {
+  const a = el('span', 'avatar av-' + size);
+  a.setAttribute('aria-hidden', 'true');
+  const c = cleanColor(p.color);
+  if (c) a.style.setProperty('--nc', c);
+  const img = p.image ? cleanImage(p.image) : avatarCache.get(cleanAvatarId(p.avatar));
+  const ic = cleanIcon(p.icon);
+  if (img) {
+    const im = el('img');
+    im.src = img; im.alt = ''; im.decoding = 'async';
+    a.appendChild(im);
+    a.classList.add('has-img');
+    if (ic) a.appendChild(el('span', 'av-badge', ic));
+  } else if (ic) {
+    a.appendChild(el('span', 'av-emoji', ic));
+    a.classList.add('emoji');
+  } else {
+    a.appendChild(el('span', 'av-initial', [...String(p.name || '?').trim()][0] || '?'));
+    a.classList.add('initial');
+  }
+  return a;
+}
+
+/** 名前（アバター付き） */
+function nameEl(p, size = 's') {
+  const w = el('span', 'pname');
+  w.appendChild(avatarEl(p, size));
+  const t = el('span', 'ptext', String(p.name ?? ''));
+  const c = cleanColor(p.color);
   if (c) { t.classList.add('colored'); t.style.setProperty('--nc', c); }
   w.appendChild(t);
   return w;
 }
 
+/** 選んだ画像を 96px 四方に切り抜き・縮小して data URL にする */
+async function resizeImage(file) {
+  if (!file || !/^image\//.test(file.type)) throw new Error('画像ファイルを選んでください');
+  if (file.size > 15e6) throw new Error('画像が大きすぎます（15MBまで）');
+  const bmp = await createImageBitmap(file);
+  const S = 96;
+  const cv = document.createElement('canvas');
+  cv.width = cv.height = S;
+  const ctx = cv.getContext('2d');
+  const m = Math.min(bmp.width, bmp.height);
+  ctx.imageSmoothingQuality = 'high';
+  ctx.drawImage(bmp, (bmp.width - m) / 2, (bmp.height - m) / 2, m, m, 0, 0, S, S);
+  bmp.close?.();
+  for (const q of [0.85, 0.7, 0.55, 0.4]) {
+    let url = cv.toDataURL('image/webp', q);
+    if (!url.startsWith('data:image/webp')) {
+      // webp を作れないブラウザは jpeg（透明部分は白）
+      const c2 = document.createElement('canvas');
+      c2.width = c2.height = S;
+      const x = c2.getContext('2d');
+      x.fillStyle = '#ffffff'; x.fillRect(0, 0, S, S); x.drawImage(cv, 0, 0);
+      url = c2.toDataURL('image/jpeg', q);
+    }
+    if (cleanImage(url)) return url;
+  }
+  throw new Error('画像を小さくできませんでした');
+}
+
 function setupStylePicker() {
   const cp = $('colorPicker'), ip = $('iconPicker');
-  const save = () => { localStorage.setItem('playerStyle', JSON.stringify(style)); sync(); };
+  const save = () => {
+    try { localStorage.setItem('playerStyle', JSON.stringify(style)); } catch { toast('設定を保存できませんでした'); }
+    sync();
+  };
   const colorBtns = [];
   const mkColor = (c, label) => {
     const b = el('button', 'swatch' + (c ? '' : ' none'));
@@ -104,6 +178,16 @@ function setupStylePicker() {
   mkIcon('');
   NAME_ICONS.forEach(mkIcon);
 
+  // 画像のアップロード（端末の中で縮小し、ルームには小さな画像だけを送る）
+  const file = $('imageInput');
+  file.onchange = async () => {
+    const f = file.files?.[0];
+    file.value = '';
+    if (!f) return;
+    try { style.image = await resizeImage(f); save(); toast('アイコン画像を設定しました'); } catch (e) { toast(e.message || '画像を読み込めませんでした'); }
+  };
+  $('btnImageClear').onclick = () => { style.image = ''; save(); };
+
   function sync() {
     const inPalette = !style.color || NAME_COLORS.includes(style.color);
     for (const b of colorBtns) b.setAttribute('aria-pressed', String(b.dataset.color === style.color));
@@ -111,12 +195,161 @@ function setupStylePicker() {
     custom.style.setProperty('--sw', inPalette ? 'transparent' : style.color);
     ci.value = style.color || '#888888';
     for (const b of iconBtns) b.setAttribute('aria-pressed', String(b.dataset.icon === style.icon));
-    $('namePreview').replaceChildren(nameEl(nameInput.value.trim() || 'ゲスト', style.color, style.icon));
+    $('btnImageClear').hidden = !style.image;
+    $('imagePick').textContent = style.image ? '画像を変える' : '画像を選ぶ';
+    $('namePreview').replaceChildren(nameEl({ name: nameInput.value.trim() || 'ゲスト', ...style }, 'l'));
   }
   nameInput.addEventListener('input', sync);
   sync();
 }
 setupStylePicker();
+
+// ---------- Googleログイン・戦績・レーティング ----------
+const LOCAL_KEY = 'localRecord';
+let ratingTable = null;   // Map(uid -> {r, g, w, history})
+const verifyState = new Map(); // `${uid}|${clientId}` -> true / false / 'pending'
+
+function localRecord() {
+  const j = readJSON(LOCAL_KEY);
+  return { g: j.g | 0, w: j.w | 0, history: Array.isArray(j.history) ? j.history : [], keys: Array.isArray(j.keys) ? j.keys : [] };
+}
+
+/** 対局が終わったとき（相手チームに他のプレイヤーがいた対局だけ） */
+function maybeRecord() {
+  const sn = snap;
+  if (!sn || sn.phase !== 'ended' || !sn.game?.result || !sn.clock?.startAt || !session) return;
+  const mine = mySeats();
+  if (!mine.length) return;
+  if (new Set(mine.map(team)).size !== 1) return; // 両チームを自分で持っている対局は数えない
+  const myTeam = team(mine[0]);
+  const hasOpponent = sn.seats.some((s, i) => team(i) !== myTeam && s.kind === 'human' && s.owner && s.owner !== session.clientId);
+  if (!hasOpponent) return; // 自分だけ・内蔵AI相手だけの対局は数えない
+  const room = session instanceof HttpSession ? 'lan' : (roomCode || 'room');
+  const matchKey = (room + '-' + sn.clock.startAt).replace(/[^A-Za-z0-9-]/g, '').slice(0, 60);
+  const rec = localRecord();
+  if (rec.keys.includes(matchKey)) return;
+  const win = sn.game.result.winnerTeam === myTeam;
+  rec.keys = rec.keys.concat(matchKey).slice(-200);
+  rec.g++; if (win) rec.w++;
+  rec.history = rec.history.concat({ at: Date.now(), win }).slice(-20);
+  try { localStorage.setItem(LOCAL_KEY, JSON.stringify(rec)); } catch { /* 無視 */ }
+  if (currentUser()) reportCloud(sn, matchKey, myTeam);
+  renderRecord();
+}
+
+/** 本人確認できたログイン済みプレイヤーだけで結果を報告する */
+async function reportCloud(sn, matchKey, myTeam) {
+  const me = currentUser();
+  const players = new Map([[me.uid, myTeam]]);
+  const bad = new Set();
+  for (let i = 0; i < 4; i++) {
+    const s = sn.seats[i];
+    if (s.kind !== 'human' || !s.owner || s.owner === session?.clientId) continue;
+    const c = (sn.clients || []).find((x) => x && x.id === s.owner);
+    const uid = cleanUid(c?.uid);
+    if (!uid || uid === me.uid) continue;
+    if (await verifyClient(uid, s.owner) !== true) continue;
+    if (players.has(uid) && players.get(uid) !== team(i)) bad.add(uid);
+    players.set(uid, team(i));
+  }
+  for (const u of bad) players.delete(u);
+  if (![...players.values()].some((t) => t !== myTeam)) return; // ログイン済みの相手がいない → レート対象外
+  const ok = await reportResult({ matchKey, players: [...players].map(([u, t]) => u + ':' + t).sort(), winnerTeam: sn.game.result.winnerTeam });
+  if (ok) { toast('対局結果を送りました（相手の報告と一致するとレートに反映されます）'); setTimeout(refreshRatings, 4000); }
+}
+
+async function refreshRatings() {
+  if (!currentUser()) { ratingTable = null; renderRecord(); return; }
+  try { ratingTable = await loadRatings(); } catch (e) { console.warn('ratings', e); }
+  renderRecord();
+  if (snap) renderSide();
+}
+
+/** ルームの参加者のレート（本人確認できた人だけ）。確認中は null */
+function verifiedRating(c) {
+  const uid = cleanUid(c?.uid);
+  if (!uid || !currentUser() || !ratingTable) return null;
+  const k = uid + '|' + c.id;
+  const st = verifyState.get(k);
+  if (st === undefined) {
+    verifyState.set(k, 'pending');
+    verifyClient(uid, c.id).then((ok) => { verifyState.set(k, ok === true); if (snap) renderSide(); });
+    return null;
+  }
+  if (st !== true) return null;
+  return ratingTable.get(uid) || { r: INITIAL_RATING, g: 0, w: 0, history: [] };
+}
+
+const pct = (w, g) => (g ? Math.round((w / g) * 100) + '%' : '-');
+
+function statCell(label, value, cls = '') {
+  const d = el('div', 'stat ' + cls);
+  d.append(el('b', '', value), el('span', '', label));
+  return d;
+}
+
+function renderRecord() {
+  const box = $('recordBody');
+  if (!box) return;
+  const user = currentUser();
+  const acct = $('accountBox');
+  acct.replaceChildren();
+  if (!accountEnabled) {
+    acct.appendChild(el('span', 'muted small-note', 'Googleログインは未設定です（README 参照）'));
+  } else if (user) {
+    const who = el('span', 'acct-user');
+    who.append(nameEl({ name: user.name || 'ログイン中', ...style }, 's'));
+    const out = el('button', 'ghost small', 'ログアウト');
+    out.onclick = () => signOut().catch((e) => toast('ログアウトできませんでした: ' + e.message));
+    acct.append(who, out);
+  } else {
+    const b = el('button', 'small primary', 'Googleでログイン');
+    b.onclick = () => signIn().catch((e) => { if (e?.code !== 'auth/popup-closed-by-user') toast('ログインできませんでした: ' + (e.code || e.message)); });
+    acct.appendChild(b);
+  }
+
+  box.replaceChildren();
+  const grid = el('div', 'stats');
+  let hist = [];
+  if (user) {
+    const me = ratingTable?.get(user.uid) || { r: INITIAL_RATING, g: 0, w: 0, history: [] };
+    grid.append(
+      statCell('レーティング', ratingTable ? String(Math.round(me.r)) : '…', 'big'),
+      statCell('対局', String(me.g)), statCell('勝ち', String(me.w)), statCell('負け', String(me.g - me.w)), statCell('勝率', pct(me.w, me.g)),
+    );
+    hist = me.history.slice().reverse().map((h) => ({ at: h.at, win: h.win, delta: h.delta, r: h.r }));
+    box.appendChild(grid);
+    box.appendChild(el('p', 'hint', '確定した対局（相手チームのログイン済みプレイヤーと結果の報告が一致したもの）から計算しています。'));
+  } else {
+    const rec = localRecord();
+    grid.append(statCell('対局', String(rec.g)), statCell('勝ち', String(rec.w)), statCell('負け', String(rec.g - rec.w)), statCell('勝率', pct(rec.w, rec.g)));
+    hist = rec.history.slice().reverse();
+    box.appendChild(grid);
+    box.appendChild(el('p', 'hint', accountEnabled
+      ? 'この端末だけの記録です。Googleでログインすると、相手と結果を照らし合わせたレーティングが付きます。'
+      : 'この端末だけの記録です。'));
+  }
+  if (hist.length) {
+    const ul = el('ul', 'recent');
+    for (const h of hist.slice(0, 10)) {
+      const li = el('li', h.win ? 'win' : 'loss');
+      li.appendChild(el('b', '', h.win ? '勝ち' : '負け'));
+      li.appendChild(el('span', 'when', new Date(h.at).toLocaleString('ja-JP', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' })));
+      if (h.delta != null) li.appendChild(el('span', 'delta', (h.delta >= 0 ? '+' : '') + Math.round(h.delta) + ' → ' + Math.round(h.r)));
+      ul.appendChild(li);
+    }
+    box.appendChild(ul);
+  } else box.appendChild(el('p', 'muted small-note', 'まだ記録がありません。相手チームに他のプレイヤーがいる対局だけを数えます。'));
+}
+
+onUserChange((u) => {
+  verifyState.clear();
+  if (u) bindClient(getClientId(), playerName()).catch((e) => console.warn('bind', e));
+  session?.setExtra?.({ uid: u?.uid || '' });
+  refreshRatings();
+});
+initAccount();
+renderRecord();
 
 const handlers = {
   onState(s, off) { if (!session) return; snap = s; offset = off; onSnapshot(); },
@@ -127,18 +360,19 @@ const handlers = {
   },
   onError(t) { pendingPly = -1; toast(t); if (snap) onSnapshot(); },
   onAiInfo(i) { aiInfo[i.seat] = i; renderAiInfo(); },
+  onAvatars(map) { setAvatars(map); },
 };
 
-$('btnHost').onclick = () => enterRoom(new HostSession(handlers, { online: true, name: playerName(), profile: playerProfile() }));
-$('btnLocal').onclick = () => enterRoom(new HostSession(handlers, { online: false, name: playerName(), profile: playerProfile() }));
+$('btnHost').onclick = () => enterRoom(new HostSession(handlers, { online: true, name: playerName(), profile: playerProfile(), extra: playerExtra() }));
+$('btnLocal').onclick = () => enterRoom(new HostSession(handlers, { online: false, name: playerName(), profile: playerProfile(), extra: playerExtra() }));
 $('joinForm').addEventListener('submit', (e) => {
   e.preventDefault();
   const code = parseCode($('codeInput').value);
   if (!code) { toast('5文字のルームコード（または招待リンク）を入力してください'); $('codeInput').focus(); return; }
   $('codeInput').value = code;
-  enterRoom(new GuestSession(handlers, { code, name: playerName(), profile: playerProfile() }));
+  enterRoom(new GuestSession(handlers, { code, name: playerName(), profile: playerProfile(), extra: playerExtra() }));
 });
-$('btnLan').onclick = () => enterRoom(new HttpSession(handlers, { base: '', name: playerName(), profile: playerProfile() }));
+$('btnLan').onclick = () => enterRoom(new HttpSession(handlers, { base: '', name: playerName(), profile: playerProfile(), extra: playerExtra() }));
 
 /** コード or 招待リンクからルームコードを取り出す */
 function parseCode(text) {
@@ -174,7 +408,7 @@ if (urlCode && saved?.online && saved.code === urlCode) {
 }
 }
 function resumeHost(data) {
-  enterRoom(new HostSession(handlers, { online: !!data.online, name: playerName(), profile: playerProfile(), resume: data }));
+  enterRoom(new HostSession(handlers, { online: !!data.online, name: playerName(), profile: playerProfile(), extra: playerExtra(), resume: data }));
   toast('対局を再開しました');
 }
 
@@ -182,6 +416,8 @@ function enterRoom(s) {
   session?.close({ keepSaved: true });
   myAuto?.close(); myAuto = null;
   snap = null; sel = null; aiInfo = {}; roomCode = null; pendingPly = -1; lastPly = -1;
+  avatarCache.clear();
+  if (currentUser()) bindClient(s.clientId, playerName()).catch((e) => console.warn('bind', e));
   $('roomCodeBox').hidden = true;
   $('resumeBox').hidden = true;
   $('home').hidden = true;
@@ -224,6 +460,7 @@ $('btnLeave').onclick = async () => {
   myAuto?.close(); myAuto = null;
   const url = new URL(location.href); url.search = ''; history.replaceState(null, '', url);
   $('room').hidden = true; $('home').hidden = false;
+  renderRecord();
   $('status').textContent = ''; $('status').className = 'status';
   document.title = BASE_TITLE;
 };
@@ -289,6 +526,7 @@ function onSnapshot() {
   wasMyTurn = myTurn;
   render(plyChanged);
   driveMyAI();
+  if (snap.phase === 'ended') maybeRecord();
 }
 
 // ---------- 盤 ----------
@@ -368,11 +606,11 @@ function occupantText(s, seat) {
   return (seat >= 2 ? `${s.name}のAI` : s.name);
 }
 /** 座っている人の表示（人間の席なら色・アイコン付きの名前） */
-function occupantNodes(s, seat, aiLabel = '内蔵AI') {
+function occupantNodes(s, seat, aiLabel = '内蔵AI', size = 's') {
   if (!s) return [];
   if (s.kind === 'ai') return [aiLabel];
   if (s.kind === 'open') return ['空席'];
-  const nodes = [nameEl(s.name, s.color, s.icon)];
+  const nodes = [nameEl(s, size)];
   if (seat >= 2) nodes.push('のAI');
   return nodes;
 }
@@ -435,7 +673,7 @@ function renderSide() {
     if (canAct()) { sub += ' ― あなたの番です'; bannerText = sel ? '移動先を選んでください' + (matchMedia('(hover: hover)').matches ? '（Esc で取り消し）' : '') : 'あなたの番です。動かす駒を選んでください'; banner.classList.add('mine'); }
     else if (pendingPly === g.ply) bannerText = '送信中…';
     else if (s.kind === 'ai' || (t >= 2 && s.kind === 'human')) { sub += ' ― AI 思考中…'; bannerText = `${SEAT_NAMES[t]}のAIが考えています`; }
-    else bannerText = [nameEl(s.name || SEAT_NAMES[t], s.color, s.icon), 'さんの手番です'];
+    else bannerText = [nameEl({ ...s, name: s.name || SEAT_NAMES[t] }, 's'), 'さんの手番です'];
     ti.appendChild(el('span', 'sub', sub));
   }
   if (Array.isArray(bannerText)) banner.replaceChildren(...bannerText); else banner.textContent = bannerText;
@@ -472,7 +710,7 @@ function renderSide() {
     const mid = el('div', 'occ');
     if (s) {
       if (s.kind === 'human' && s.online !== null) mid.appendChild(el('i', `dot ${s.online ? 'on' : 'off'}`));
-      mid.append(...occupantNodes(s, i, '内蔵AI（ホストが実行）'), s.kind === 'human' && i >= 2 && s.engine ? `（${s.engine}）` : '');
+      mid.append(...occupantNodes(s, i, '内蔵AI（ホストが実行）', 'm'), s.kind === 'human' && i >= 2 && s.engine ? `（${s.engine}）` : '');
       if (s.owner === session.clientId) mid.appendChild(el('span', 'you', 'あなた'));
       mid.title = mid.textContent;
     }
@@ -587,7 +825,9 @@ function renderPeople() {
     const seats = snap.seats.map((s, i) => (s.kind === 'human' && s.owner === c.id ? i : -1)).filter((i) => i >= 0);
     const li = el('li', c.online ? '' : 'offline');
     li.appendChild(el('i', `dot ${c.online ? 'on' : 'off'}`));
-    li.appendChild(nameEl(c.name || 'ゲスト', c.color, c.icon));
+    li.appendChild(nameEl({ ...c, name: c.name || 'ゲスト' }, 'm'));
+    const rt = verifiedRating(c);
+    if (rt) { const b = el('span', 'rating', 'R' + Math.round(rt.r)); b.title = `レーティング ${Math.round(rt.r)}（${rt.w}勝${rt.g - rt.w}敗・本人確認済み）`; li.appendChild(b); }
     if (c.id === session.clientId) li.appendChild(el('span', 'you', 'あなた'));
     li.appendChild(el('span', 'role', seats.length ? seats.map((i) => SEAT_NAMES[i]).join('・') : '観戦'));
     ul.appendChild(li);
