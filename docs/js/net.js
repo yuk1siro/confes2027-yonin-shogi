@@ -25,6 +25,21 @@ const RELAYS = [
   { url: 'wss://public.cloud.shiftr.io', opts: { username: 'public', password: 'public' } }, // 443番ポート
 ];
 
+/** 外部ライブラリ（キャッシュ等で未読込なら動的に読み込む） */
+function loadScript(src) {
+  return new Promise((resolve) => {
+    const el = document.createElement('script');
+    el.src = src; el.onload = resolve; el.onerror = resolve;
+    document.head.appendChild(el);
+  });
+}
+async function ensureLibs() {
+  const jobs = [];
+  if (typeof Peer === 'undefined') jobs.push(loadScript('https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js'));
+  if (typeof mqtt === 'undefined') jobs.push(loadScript('https://unpkg.com/mqtt@5.10.1/dist/mqtt.min.js'));
+  await Promise.all(jobs);
+}
+
 const PEER_OPTS = {
   debug: 1,
   config: {
@@ -91,8 +106,11 @@ export class HostSession extends BaseSession {
     this.code = newCode();
     this.h.onStatus('ルームを作成中…', 'wait');
     this.channelsUp = new Set();
-    this._openPeer();
-    this._openRelays();
+    ensureLibs().then(() => {
+      if (typeof Peer === 'undefined' && typeof mqtt === 'undefined') { this.h.onStatus('通信ライブラリを読み込めませんでした（ネット接続を確認）', 'err'); return; }
+      this._openPeer();
+      this._openRelays();
+    });
     // 中継経由の参加者は ping が途絶えたらオフライン扱い
     this.aliveTimer = setInterval(() => {
       const now = Date.now();
@@ -235,8 +253,7 @@ export class GuestSession extends BaseSession {
     this.active = null; // 実際に使う経路 {kind, send}
     this.gotState = false;
     this.h.onStatus(`ルーム ${this.code} に接続中…`, 'wait');
-    this._startP2P();
-    this._startRelays();
+    ensureLibs().then(() => { if (this.closed) return; this._startP2P(); this._startRelays(); });
     this.notFoundTimer = setTimeout(() => {
       if (!this.gotState && !this.closed) this.h.onStatus(`ルーム ${this.code} に接続できません（コードが正しいか、ホストがページを開いたままか確認してください）`, 'err');
     }, 15000);

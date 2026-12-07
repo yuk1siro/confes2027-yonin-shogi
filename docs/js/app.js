@@ -3,7 +3,7 @@ import {
   Position, SEAT_NAMES, TEAM_NAMES, PIECE_NAMES, HAND_TYPES, rot, team,
   mFrom, mTo, mPromo, mDrop, isDrop, sqFile, KING,
 } from './engine.js';
-import { HostSession, GuestSession, HttpSession } from './net.js';
+import { HostSession, GuestSession, HttpSession } from './net.js?v=3';
 
 const $ = (id) => document.getElementById(id);
 const ANG = [0, 90, 180, 270];
