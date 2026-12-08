@@ -1,7 +1,7 @@
 // Googleログイン（Firebase Authentication）と、対局結果の報告・レートの読み込み（Firestore）。
 // Firebase の SDK は CDN から必要になったときだけ読み込む（依存パッケージなし）。
-import { firebaseConfig } from './firebase-config.js?v=8';
-import { computeRatings } from './rating.js?v=8';
+import { firebaseConfig } from './firebase-config.js?v=9';
+import { computeRatings } from './rating.js?v=9';
 
 const SDK = 'https://www.gstatic.com/firebasejs/10.12.2/';
 const CACHE_KEY = 'reportsCache';

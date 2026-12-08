@@ -400,6 +400,7 @@ input::placeholder { color: color-mix(in srgb, var(--muted) 70%, transparent); }
 .seat .occ { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .seat .you { color: var(--shu); font-size: .85em; margin-left: .2em; }
 .seat select { padding: .25em .4em; font-size: .92em; max-width: 9.5em; }
+.seat .seat-ctl { display: flex; align-items: center; gap: .35em; }
 .lobby-ctl { margin-top: .9em; display: flex; flex-direction: column; gap: .7em; font-size: .88em; }
 .lobby-ctl label { display: flex; align-items: center; gap: .5em; }
 .lobby-ctl .note { font-size: .82em; color: var(--muted); }

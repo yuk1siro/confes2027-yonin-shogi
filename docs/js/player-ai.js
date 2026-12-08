@@ -53,7 +53,7 @@ export class AutoPlayer {
 
   _ensureWorker() {
     if (this.worker) return;
-    this.worker = new Worker(new URL('./ai-worker.js?v=8', import.meta.url), { type: 'module' });
+    this.worker = new Worker(new URL('./ai-worker.js?v=9', import.meta.url), { type: 'module' });
     this.worker.onmessage = (e) => this._resolve?.(e.data);
     // ワーカーが落ちたら作り直し、その手はエラー扱いにする
     this.worker.onerror = (e) => { console.warn('AI worker', e.message); this._killWorker(); this._resolve?.({ id: this.reqId, move: null, error: 'AI の内部エラー' }); };
@@ -73,7 +73,10 @@ export class AutoPlayer {
     if (this.doneKey === key) return;  // この局面は処理済み
     this.busyKey = key;
     const c = snap.config;
-    const limit = c.timed ? c.aiMoveMs : 60000;
+    // 人間の席（南・西）を AI に任せたときは、その席の持ち時間（残り＋秒読み、最大60秒）で考える
+    const limit = !c.timed ? 60000
+      : seat < 2 ? Math.max(c.humanByoMs || 5000, Math.min(60000, (snap.clock?.bank?.[seat] ?? 0) + (c.humanByoMs || 5000)))
+        : c.aiMoveMs;
     const ply = snap.game.ply;
     const t0 = Date.now();
     const finish = (msg, info) => {

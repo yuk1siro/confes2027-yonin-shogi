@@ -65,6 +65,19 @@ function helloProfile(msg) {
   return { ...(p || { color: '', icon: '' }), image: msg.image === undefined ? '' : msg.image, uid: msg.uid === undefined ? '' : msg.uid };
 }
 
+// 席の指し手: 'self'(本人が手で指す) / 'http'(自作AI) / 'builtin'(内蔵AI)。どの方角でも選べる
+export const SEAT_CTRLS = ['self', 'http', 'builtin'];
+export const CTRL_LABEL = { self: '自分', http: '自作AI', builtin: '内蔵AI' };
+function seatCtrl(msg, seat) {
+  let ctrl = msg.ctrl;
+  if (!SEAT_CTRLS.includes(ctrl)) {
+    // ctrl を送らない古いクライアント: 人間の席は本人、アルゴリズム席は engine の表示から推定
+    const e = String(msg.engine || '');
+    ctrl = seat < 2 || e === '手動' ? 'self' : e === '自作AI' ? 'http' : 'builtin';
+  }
+  return { ctrl, engine: ctrl === 'self' ? '' : CTRL_LABEL[ctrl] };
+}
+
 // 座席の種類: 'open'(空席) / 'human'(誰かが着席) / 'ai'(ホストが動かすAI)
 export class Match {
   constructor(opts = {}) {
@@ -152,7 +165,7 @@ export class Match {
         if (!s) return '座席が不正です';
         const offline = this.takeOfflineSeats && s.kind === 'human' && this.clients.get(s.owner)?.online === false;
         if (s.kind !== 'open' && !offline && !(s.kind === 'human' && s.owner === clientId)) return 'その席は埋まっています';
-        this.seats[msg.seat] = { ...s, kind: 'human', owner: clientId, name: msg.name || this.clients.get(clientId)?.name || 'プレイヤー', ...this._seatProfile(clientId, msg), engine: String(msg.engine || '').slice(0, 20) };
+        this.seats[msg.seat] = { ...s, kind: 'human', owner: clientId, name: msg.name || this.clients.get(clientId)?.name || 'プレイヤー', ...this._seatProfile(clientId, msg), ...seatCtrl(msg, msg.seat) };
         this._changed();
         return null;
       }
@@ -160,7 +173,7 @@ export class Match {
         const s = this.seats[msg.seat];
         if (!s) return '座席が不正です';
         if (!admin && s.owner !== clientId) return '自分の席ではありません';
-        this.seats[msg.seat] = { ...s, kind: 'open', owner: null, name: '', color: '', icon: '', avatar: '' };
+        this.seats[msg.seat] = { ...s, kind: 'open', owner: null, name: '', color: '', icon: '', avatar: '', ctrl: '', engine: '' };
         this._changed();
         return null;
       }
@@ -170,9 +183,9 @@ export class Match {
         if (!s) return '座席が不正です';
         if (msg.kind === 'ai') {
           if (!this.allowAI) return 'このサーバではAI席は使えません（solver クライアントを接続してください）';
-          this.seats[msg.seat] = { ...s, kind: 'ai', owner: null, name: 'AI', color: '', icon: '', avatar: '' };
-        } else if (msg.kind === 'open') this.seats[msg.seat] = { ...s, kind: 'open', owner: null, name: '', color: '', icon: '', avatar: '' };
-        else if (msg.kind === 'human') this.seats[msg.seat] = { ...s, kind: 'human', owner: msg.owner ?? clientId, name: msg.name || this.clients.get(msg.owner ?? clientId)?.name || 'プレイヤー', ...this._seatProfile(msg.owner ?? clientId, msg), engine: String(msg.engine || '').slice(0, 20) };
+          this.seats[msg.seat] = { ...s, kind: 'ai', owner: null, name: 'AI', color: '', icon: '', avatar: '', ctrl: 'builtin', engine: '' };
+        } else if (msg.kind === 'open') this.seats[msg.seat] = { ...s, kind: 'open', owner: null, name: '', color: '', icon: '', avatar: '', ctrl: '', engine: '' };
+        else if (msg.kind === 'human') this.seats[msg.seat] = { ...s, kind: 'human', owner: msg.owner ?? clientId, name: msg.name || this.clients.get(msg.owner ?? clientId)?.name || 'プレイヤー', ...this._seatProfile(msg.owner ?? clientId, msg), ...seatCtrl(msg, msg.seat) };
         this._changed();
         return null;
       }
@@ -223,7 +236,7 @@ export class Match {
         const ok = this.game.play(m);
         if (!ok) {
           // ルール: アルゴリズムが指せない手を返した場合はパス
-          if (s.kind === 'ai' || (msg.passOnIllegal && !this._isHumanSeat(seat))) { this._passCurrent('不正な手', now); return `${SEAT_NAMES[seat]}のAIが不正な手を返したためパスになりました`; }
+          if (s.kind === 'ai' || (msg.passOnIllegal && (!this._isHumanSeat(seat) || (s.ctrl && s.ctrl !== 'self')))) { this._passCurrent('不正な手', now); return `${SEAT_NAMES[seat]}のAIが不正な手を返したためパスになりました`; }
           return '指せない手です';
         }
         this._afterTurn(seat, now);
