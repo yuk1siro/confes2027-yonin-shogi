@@ -16,6 +16,8 @@ export function buildRequest(gameJSON, seat, timeLimitMs) {
     hands: gameJSON.pos.hands,  // hands[対局者] = [歩,銀,金,飛]
     turn: gameJSON.pos.turn,
     legalMoves: pos.legalMoves(seat).map(moveToJSON),
+    mode: gameJSON.survival ? 'survival' : 'normal', // survival: 詰んだ人は脱落して続行
+    eliminated: [0, 1, 2, 3].filter((p) => pos.isOut(p)), // 脱落した対局者（駒は盤から消える）
   };
 }
 
@@ -53,7 +55,7 @@ export class AutoPlayer {
 
   _ensureWorker() {
     if (this.worker) return;
-    this.worker = new Worker(new URL('./ai-worker.js?v=9', import.meta.url), { type: 'module' });
+    this.worker = new Worker(new URL('./ai-worker.js?v=11', import.meta.url), { type: 'module' });
     this.worker.onmessage = (e) => this._resolve?.(e.data);
     // ワーカーが落ちたら作り直し、その手はエラー扱いにする
     this.worker.onerror = (e) => { console.warn('AI worker', e.message); this._killWorker(); this._resolve?.({ id: this.reqId, move: null, error: 'AI の内部エラー' }); };

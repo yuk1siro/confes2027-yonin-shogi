@@ -8,7 +8,9 @@ export const DEFAULT_CONFIG = {
   aiMoveMs: 10 * 1000,         // アルゴリズム: 1手10秒
   gameMs: 25 * 60 * 1000,      // 25分で点数判定
   aiThinkMs: 3000,             // ホストのAIが実際に考える時間
+  mode: 'normal',              // 'normal'(大会ルール) / 'survival'(詰んだ人は脱落、最後の1チームまで続ける)
 };
+export const MODE_LABEL = { normal: '通常（大会ルール）', survival: 'サバイバル（最後の1チームまで）' };
 
 // ---- 名前の色・アイコン（外から来る値は必ずここを通す） ----
 /** 選べる色（どれも中くらいの明るさ。表示時に CSS でテーマに合わせて明るさを調整する） */
@@ -78,7 +80,7 @@ function seatCtrl(msg, seat) {
   return { ctrl, engine: ctrl === 'self' ? '' : CTRL_LABEL[ctrl] };
 }
 
-// 座席の種類: 'open'(空席) / 'human'(誰かが着席) / 'ai'(ホストが動かすAI)
+// 座席の種類: 'none'(なし。2〜3人で遊ぶときの不在席) / 'open'(空席) / 'human'(誰かが着席) / 'ai'(ホストが動かすAI)
 export class Match {
   constructor(opts = {}) {
     this.config = { ...DEFAULT_CONFIG, ...(opts.config || {}) };
@@ -184,7 +186,8 @@ export class Match {
         if (msg.kind === 'ai') {
           if (!this.allowAI) return 'このサーバではAI席は使えません（solver クライアントを接続してください）';
           this.seats[msg.seat] = { ...s, kind: 'ai', owner: null, name: 'AI', color: '', icon: '', avatar: '', ctrl: 'builtin', engine: '' };
-        } else if (msg.kind === 'open') this.seats[msg.seat] = { ...s, kind: 'open', owner: null, name: '', color: '', icon: '', avatar: '', ctrl: '', engine: '' };
+        } else if (msg.kind === 'none') this.seats[msg.seat] = { ...s, kind: 'none', owner: null, name: '', color: '', icon: '', avatar: '', ctrl: '', engine: '' };
+        else if (msg.kind === 'open') this.seats[msg.seat] = { ...s, kind: 'open', owner: null, name: '', color: '', icon: '', avatar: '', ctrl: '', engine: '' };
         else if (msg.kind === 'human') this.seats[msg.seat] = { ...s, kind: 'human', owner: msg.owner ?? clientId, name: msg.name || this.clients.get(msg.owner ?? clientId)?.name || 'プレイヤー', ...this._seatProfile(msg.owner ?? clientId, msg), ...seatCtrl(msg, msg.seat) };
         this._changed();
         return null;
@@ -193,11 +196,14 @@ export class Match {
         if (!admin) return '権限がありません';
         if (this.phase === 'playing') return '対局中は変更できません';
         this.config = { ...this.config, ...msg.config };
+        if (!MODE_LABEL[this.config.mode]) this.config.mode = 'normal';
         this._changed();
         return null;
       case 'start':
         if (!admin) return '権限がありません';
-        if (this.seats.some((s) => s.kind === 'open')) return '空席があります（AI を割り当てるか着席してください）';
+        if (this.seats.some((s) => s.kind === 'open')) return '空席があります（AI を割り当てるか着席するか「なし」にしてください）';
+        // 2〜4人。どちらのチームにも1人以上必要
+        for (const tm of [0, 1]) if (this.seats[tm].kind === 'none' && this.seats[tm + 2].kind === 'none') return `${tm ? '後手（西・東）' : '先手（南・北）'}チームに1人以上必要です`;
         this.start(now);
         return null;
       case 'reset':
@@ -260,13 +266,15 @@ export class Match {
   }
 
   start(now = Date.now()) {
-    this.game = new Game();
+    const survival = this.config.mode === 'survival';
+    const absent = this.seats.map((s, i) => (s.kind === 'none' ? i : -1)).filter((i) => i >= 0);
+    this.game = new Game(undefined, { survival, absent });
     this.phase = 'playing';
     this.message = '';
     const c = this.config;
     this.clock = {
       startAt: now,
-      gameDeadline: c.timed ? now + c.gameMs : null,
+      gameDeadline: c.timed && !survival ? now + c.gameMs : null, // サバイバルは25分の点数判定なし
       bank: [c.humanBankMs, c.humanBankMs, c.humanBankMs, c.humanBankMs],
       turnStart: now,
       deadline: null,

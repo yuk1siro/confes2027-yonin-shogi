@@ -7,8 +7,8 @@
 //  - ホスト⇔参加者で 4 秒ごとに ping/pong。12 秒応答がなければ切断とみなし、全経路で再接続
 //  - ホストの時計はワーカー上のタイマーで回す（タブが裏に回ってもタイマーが間引かれない）
 //  - ホストがページを再読込しても、同じタブなら同じルームコード・同じ局面で再開できる
-import { Match, cleanColor, cleanIcon, cleanImage, cleanUid } from './match.js?v=9';
-import { AutoPlayer } from './player-ai.js?v=9';
+import { Match, cleanColor, cleanIcon, cleanImage, cleanUid } from './match.js?v=11';
+import { AutoPlayer } from './player-ai.js?v=11';
 
 /** 自分の名前の色・アイコン {color, icon}（未設定は ''）。すべての要求に付ける */
 const cleanProfile = (p) => ({ color: cleanColor(p?.color), icon: cleanIcon(p?.icon) });

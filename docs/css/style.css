@@ -340,6 +340,8 @@ input::placeholder { color: color-mix(in srgb, var(--muted) 70%, transparent); }
 .hand-slot.top .hand.active::after { left: 0; right: 0; top: -1px; height: 2px; }
 .hand-slot.left .hand.active::after { top: 0; bottom: 0; right: -1px; width: 2px; }
 .hand-slot.right .hand.active::after { top: 0; bottom: 0; left: -1px; width: 2px; }
+.hand.out { opacity: .55; }
+.hand .out-tag { display: inline-block; margin-left: .3em; padding: 0 .35em; border-radius: 3px; background: var(--shu); color: #fff; font-size: .9em; }
 .hand .who { font-size: .74em; line-height: 1.3; color: var(--muted); min-width: 5.5em; }
 .hand.vertical .who { width: 100%; min-width: 0; text-align: center; }
 .hand .who b { color: var(--ink); font-family: var(--serif); font-size: 1.3em; margin-right: .25em; }

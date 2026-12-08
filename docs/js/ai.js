@@ -287,6 +287,7 @@ export function evaluate(pos) {
   // 玉の安全度
   const danger = [0, 0, 0, 0];
   for (let p = 0; p < 4; p++) {
+    if ((pos.out >> p) & 1) continue; // 脱落した対局者（サバイバル）
     const k = pos.kings[p];
     const tm = p & 1, en = 1 - tm;
     let attackedN = 0, escapes = 0, defenders = 0, near = 0;

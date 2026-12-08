@@ -128,6 +128,7 @@ export class Position {
     this.hands = new Uint8Array(20); // p*5 + type
     this.kings = new Int8Array(4);
     this.turn = 0;
+    this.out = 0; // 脱落した対局者のビット（サバイバルモード）
     this.hlo = 0; this.hhi = 0;
     this.stack = new Int32Array(UNDO_SIZE * 512);
     this.sp = 0;
@@ -158,7 +159,7 @@ export class Position {
   clone() {
     const p = new Position();
     p.board.set(this.board); p.hands.set(this.hands); p.kings.set(this.kings);
-    p.turn = this.turn; p.hlo = this.hlo; p.hhi = this.hhi;
+    p.turn = this.turn; p.out = this.out; p.hlo = this.hlo; p.hhi = this.hhi;
     return p;
   }
 
@@ -279,7 +280,17 @@ export class Position {
     return false;
   }
 
-  inCheck(p) { return this.attacked(this.kings[p], 1 - (p & 1)); }
+  inCheck(p) { return !((this.out >> p) & 1) && this.attacked(this.kings[p], 1 - (p & 1)); }
+  isOut(p) { return ((this.out >> p) & 1) === 1; }
+  outCount() { let n = 0; for (let p = 0; p < 4; p++) n += (this.out >> p) & 1; return n; }
+
+  /** 対局者 p を脱落させる（盤上の駒と持ち駒を取り除く）。サバイバルモード用 */
+  eliminate(p) {
+    for (let sq = 0; sq < 81; sq++) if (this.board[sq] && (this.board[sq] >> 4) === p) this.board[sq] = 0;
+    for (const t of HAND_TYPES) this.hands[p * 5 + t] = 0;
+    this.out |= 1 << p;
+    this.rehash();
+  }
 
   /** 擬似合法手を out に書き込み、個数を返す */
   genPseudo(p, out, capturesOnly = false) {
@@ -394,7 +405,9 @@ export class Position {
   toJSON() {
     const hands = [];
     for (let p = 0; p < 4; p++) hands.push(HAND_TYPES.map((t) => this.hands[p * 5 + t]));
-    return { board: Array.from(this.board), hands, turn: this.turn };
+    const j = { board: Array.from(this.board), hands, turn: this.turn };
+    if (this.out) j.out = this.out;
+    return j;
   }
 
   static fromJSON(j) {
@@ -406,6 +419,7 @@ export class Position {
       if (c && (c & 15) === KING) pos.kings[c >> 4] = sq;
     }
     pos.turn = j.turn;
+    pos.out = (j.out | 0) & 15;
     pos.rehash();
     return pos;
   }
@@ -447,22 +461,35 @@ export function moveFromJSON(j) {
 
 // ---- 対局進行（ルール判定込み） ----
 export class Game {
-  constructor(pos = Position.initial()) {
+  /** @param opts.survival サバイバル: 詰んだ人は脱落して続行、ペアが2人とも脱落したチームの負け */
+  /** @param opts.absent 不在の席（2〜3人で遊ぶとき）。駒を置かず手番も飛ばす */
+  constructor(pos = Position.initial(), opts = {}) {
     this.pos = pos;
+    this.survival = !!opts.survival;
     this.ply = 0;
     this.over = false;
     this.result = null; // {loserSeat, winnerTeam, reason}
     this.log = [];
     this.lastMove = null; // {from,to,seat}
+    const absent = (opts.absent || []).filter((p) => p >= 0 && p < 4 && !pos.isOut(p));
+    if (absent.length) {
+      for (const p of absent) pos.eliminate(p);
+      this.log.push(`不在: ${absent.map((p) => SEAT_NAMES[p]).join('・')}（${4 - pos.outCount()}人で対局）`);
+      let t = pos.turn;
+      while (pos.isOut(t)) t = (t + 1) & 3;
+      pos.setTurn(t);
+    }
   }
 
   static fromJSON(j) {
-    const g = new Game(Position.fromJSON(j.pos));
+    const g = new Game(Position.fromJSON(j.pos), { survival: j.survival });
     g.ply = j.ply; g.over = j.over; g.result = j.result; g.log = j.log || []; g.lastMove = j.lastMove || null;
     return g;
   }
   toJSON() {
-    return { pos: this.pos.toJSON(), ply: this.ply, over: this.over, result: this.result, log: this.log, lastMove: this.lastMove };
+    const j = { pos: this.pos.toJSON(), ply: this.ply, over: this.over, result: this.result, log: this.log, lastMove: this.lastMove };
+    if (this.survival) j.survival = true;
+    return j;
   }
 
   get turn() { return this.pos.turn; }
@@ -481,8 +508,8 @@ export class Game {
     this.lastMove = { from: isDrop(m) ? -1 : mFrom(m), to: mTo(m), seat: p };
     this.log.push(text);
     if (captured && typeOf(captured) === KING) {
-      this._end(ownerOf(captured), '王を取られた');
-      return true;
+      if (!this.survival) { this._end(ownerOf(captured), '王を取られた'); return true; }
+      if (this._knockOut(ownerOf(captured), '王を取られた')) return true;
     }
     this._advance(p, false);
     return true;
@@ -503,7 +530,12 @@ export class Game {
     if (!passed) {
       for (let i = 1; i <= 4; i++) {
         const q = (mover + i) & 3;
-        if (pos.inCheck(q) && !pos.hasLegalMove(q)) { this._end(q, '詰み'); return; }
+        if (pos.inCheck(q) && !pos.hasLegalMove(q)) {
+          if (!this.survival) { this._end(q, '詰み'); return; }
+          if (this._knockOut(q, '詰み')) return;
+          // 駒が消えて王手の状況が変わるので最初から確認し直す
+          i = 0;
+        }
       }
     }
     // 王手がかかっている対局者を優先
@@ -514,10 +546,23 @@ export class Game {
     // 時計回り。合法手がなければパス
     for (let i = 1; i <= 4; i++) {
       const q = (mover + i) & 3;
+      if (pos.isOut(q)) continue; // 脱落した人は飛ばす
       if (pos.hasLegalMove(q)) { pos.setTurn(q); return; }
       this.log.push(`${SEAT_NAMES[q]} パス（合法手なし）`);
     }
     this._end(-1, '全員合法手なし');
+  }
+
+  /** サバイバル: q を脱落させる。ペアも脱落済みならそのチームの負けで終局して true */
+  _knockOut(q, reason) {
+    this.pos.eliminate(q);
+    const partner = (q + 2) & 3;
+    if (this.pos.isOut(partner)) {
+      this._end(q, `${reason}（${TEAM_NAMES[team(q)]}チーム全員脱落）`);
+      return true;
+    }
+    this.log.push(`${SEAT_NAMES[q]} ${reason} → 脱落`);
+    return false;
   }
 
   /** 時間切れ（25分）で点数判定 */

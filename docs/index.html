@@ -7,7 +7,7 @@
 <meta name="description" content="中国地区高専コンピュータフェスティバル2027 競技部門「四人将棋（ダブルス）」の練習用オンライン対戦サイト">
 <meta name="theme-color" content="#f5f2eb" media="(prefers-color-scheme: light)">
 <meta name="theme-color" content="#171614" media="(prefers-color-scheme: dark)">
-<link rel="stylesheet" href="css/style.css?v=9">
+<link rel="stylesheet" href="css/style.css?v=11">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpath d='M16 2 26 7 29 30H3L6 7Z' fill='%23ecd9b0' stroke='%23332a1d' stroke-width='1.6'/%3E%3Ctext x='16' y='24' font-size='13' text-anchor='middle' fill='%231f1d1a' font-family='serif' font-weight='700'%3E王%3C/text%3E%3C/svg%3E">
 <script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js" defer></script>
 <script src="https://unpkg.com/mqtt@5.10.1/dist/mqtt.min.js" defer></script>
@@ -115,6 +115,8 @@
       <dt>禁じ手</dt><dd>王手放置・二歩（自分の歩のみ）・最奥段への歩打ち・味方の駒を取る。打ち歩詰め・千日手は可。</dd>
       <dt>勝敗</dt><dd>誰か1人が詰んだら終局、詰んだ人の相手チームの勝ち。王手がなく合法手もないときはパス。</dd>
       <dt>点数判定</dt><dd>25分で決着しなければ点数判定（歩1 銀5 金6 と・成銀6 飛10 竜12、持ち駒は成る前、王0）。同点は後手チーム。</dd>
+      <dt>人数</dt><dd>2〜4人で遊べます。使わない席はホストが「なし（不在）」にすると、その席の駒は置かれず手番も飛ばします（各チーム1人以上）。</dd>
+      <dt>サバイバル</dt><dd>ルームのモードで選べる練習用ルール。詰んだ（王を取られた）人は駒と持ち駒が盤から消えて<b>脱落</b>し、残りの人で続けます。<b>ペアが2人とも脱落したチームの負け</b>で、25分の点数判定はありません。</dd>
       <dt>持ち時間</dt><dd>人間 1局10分（切れたら1手5秒）、アルゴリズム 1手10秒。時間切れはパス。</dd>
     </dl>
   </section>
@@ -224,6 +226,6 @@
 </dialog>
 
 <div id="toast" class="toast" role="alert" hidden></div>
-<script type="module" src="js/app.js?v=9"></script>
+<script type="module" src="js/app.js?v=11"></script>
 </body>
 </html>

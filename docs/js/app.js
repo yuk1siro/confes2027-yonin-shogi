@@ -3,11 +3,11 @@ import {
   Position, SEAT_NAMES, TEAM_NAMES, PIECE_NAMES, HAND_TYPES, rot, team,
   mFrom, mTo, mPromo, mDrop, isDrop, sqFile, KING,
 } from './engine.js';
-import { HostSession, GuestSession, HttpSession, savedHostRoom, clearSavedHostRoom, getClientId } from './net.js?v=9';
-import { AutoPlayer, buildRequest, callHttpAI } from './player-ai.js?v=9';
-import { NAME_COLORS, NAME_ICONS, cleanColor, cleanIcon, cleanImage, cleanAvatarId, cleanUid, CTRL_LABEL } from './match.js?v=9';
-import { accountEnabled, currentUser, onUserChange, initAccount, signIn, signOut, bindClient, verifyClient, reportResult, loadRatings } from './account.js?v=9';
-import { INITIAL_RATING } from './rating.js?v=9';
+import { HostSession, GuestSession, HttpSession, savedHostRoom, clearSavedHostRoom, getClientId } from './net.js?v=11';
+import { AutoPlayer, buildRequest, callHttpAI } from './player-ai.js?v=11';
+import { NAME_COLORS, NAME_ICONS, cleanColor, cleanIcon, cleanImage, cleanAvatarId, cleanUid, CTRL_LABEL, MODE_LABEL } from './match.js?v=11';
+import { accountEnabled, currentUser, onUserChange, initAccount, signIn, signOut, bindClient, verifyClient, reportResult, loadRatings } from './account.js?v=11';
+import { INITIAL_RATING } from './rating.js?v=11';
 
 const $ = (id) => document.getElementById(id);
 const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
@@ -620,6 +620,7 @@ function occupantNodes(s, seat, aiLabel = '内蔵AI', size = 's') {
   if (!s) return [];
   if (s.kind === 'ai') return [aiLabel];
   if (s.kind === 'open') return ['空席'];
+  if (s.kind === 'none') return ['なし'];
   const nodes = [nameEl(s, size)];
   const c = ctrlOf(s, seat);
   if (c !== 'self') nodes.push('の' + CTRL_LABEL[c]);
@@ -643,6 +644,8 @@ function renderHands(v) {
     occ.title = occ.textContent;
     who.appendChild(occ);
     h.appendChild(who);
+    const isOut = pos.isOut(seat);
+    if (isOut) { h.classList.add('out'); who.appendChild(el('span', 'out-tag', s?.kind === 'none' ? '不在' : '脱落')); }
     const clock = el('div', 'clock'); clock.id = 'clock' + seat;
     h.appendChild(clock);
     const pieces = el('div', 'pieces');
@@ -691,7 +694,9 @@ function renderSide() {
   // ロビーでは盤のすぐ下に開始ボタン（サイドパネルまでスクロールしなくて済むように）
   if (snap && snap.phase === 'lobby' && session.isHost) {
     const open = snap.seats.filter((s) => s.kind === 'open').length;
-    if (open) banner.textContent = `空席が${open}つあります。参加者を待つか、座席を内蔵AIにしてください`;
+    const noTeam = [0, 1].some((tm) => snap.seats[tm].kind === 'none' && snap.seats[tm + 2].kind === 'none');
+    if (open) banner.textContent = `空席が${open}つあります。参加者を待つか、座席を内蔵AIか「なし」にしてください`;
+    else if (noTeam) banner.textContent = 'どちらのチームにも1人以上必要です';
     else {
       const st = el('button', 'primary', '対局開始');
       st.onclick = () => session.send({ t: 'start' });
@@ -732,13 +737,13 @@ function renderSide() {
         const selEl = el('select');
         selEl.setAttribute('aria-label', `${SEAT_NAMES[i]}の席`);
         // どの方角でも「自分」「自作AI」「内蔵AI」を選べる。内蔵AI はホストのブラウザで動かす
-        const opts = [['open', '空席'], ['self', '自分'], ['http', '自作AI'], ['builtin', '内蔵AI']];
+        const opts = [['open', '空席'], ['self', '自分'], ['http', '自作AI'], ['builtin', '内蔵AI'], ['none', 'なし（不在）']];
         if (s.kind === 'human' && s.owner !== session.clientId) opts.push(['other', (cleanIcon(s.icon) ? cleanIcon(s.icon) + ' ' : '') + s.name]);
         for (const [val, label] of opts) { const o = el('option', '', label); o.value = val; selEl.appendChild(o); }
         selEl.value = s.kind === 'human' ? (s.owner === session.clientId ? ctrlOf(s, i) : 'other') : s.kind === 'ai' ? 'builtin' : s.kind;
         selEl.onchange = () => {
           const val = selEl.value;
-          if (val === 'open') session.send({ t: 'setSeat', seat: i, kind: 'open' });
+          if (val === 'open' || val === 'none') session.send({ t: 'setSeat', seat: i, kind: val });
           else if (val === 'builtin' && snap.allowAI) session.send({ t: 'setSeat', seat: i, kind: 'ai' });
           else if (val !== 'other') { rememberCtrl(i, val); session.send({ t: 'setSeat', seat: i, kind: 'human', owner: session.clientId, name: playerName(), ...playerProfile(), ctrl: val }); }
         };
@@ -781,7 +786,14 @@ function renderSide() {
       const cb = el('input'); cb.type = 'checkbox'; cb.checked = !!c.timed;
       cb.onchange = (e) => session.send({ t: 'config', config: { timed: e.target.checked } });
       timed.append(cb, '持ち時間あり（大会ルール）');
-      lc.appendChild(timed);
+      const mode = el('label', '', 'モード');
+      const ms = el('select');
+      for (const [v, t] of Object.entries(MODE_LABEL)) { const o = el('option', '', t); o.value = v; ms.appendChild(o); }
+      ms.value = MODE_LABEL[c.mode] ? c.mode : 'normal';
+      ms.onchange = () => session.send({ t: 'config', config: { mode: ms.value } });
+      mode.appendChild(ms);
+      lc.append(mode, timed);
+      if (c.mode === 'survival') lc.appendChild(el('div', 'note', '詰んだ人は駒が盤から消えて脱落し、残りで続けます。ペアが2人とも脱落したチームの負け。25分の点数判定はありません。'));
       if (snap.allowAI && snap.seats.some((s) => s.kind === 'ai')) {
         const ai = el('label', '', '内蔵AIの思考時間');
         const s = el('select');
@@ -800,18 +812,20 @@ function renderSide() {
         back.onclick = () => session.send({ t: 'reset' });
         row.append(again, back);
       } else {
-        const st = el('button', 'primary', openSeats ? `空席が${openSeats}つあります` : '対局開始');
-        st.disabled = openSeats > 0;
+        const noTeam = [0, 1].some((tm) => snap.seats[tm].kind === 'none' && snap.seats[tm + 2].kind === 'none');
+        const st = el('button', 'primary', openSeats ? `空席が${openSeats}つあります` : noTeam ? '各チーム1人以上必要' : '対局開始');
+        st.disabled = openSeats > 0 || noTeam;
         st.onclick = () => session.send({ t: 'start' });
         row.append(st);
       }
       lc.appendChild(row);
       if (session instanceof HostSession && session.online) {
         lc.appendChild(el('div', 'note', openSeats
-          ? '相手にルームコードか招待リンクを送ってください。参加者は空席に「座る」ことができます。空席を内蔵AIにすれば今すぐ始められます。'
+          ? '相手にルームコードか招待リンクを送ってください。参加者は空席に「座る」ことができます。空席を内蔵AIにするか、「なし」にして2〜3人で始めることもできます。'
           : '参加者が揃いました。'));
       }
     } else {
+      lc.appendChild(el('div', 'note', `モード: ${MODE_LABEL[snap.config.mode] || MODE_LABEL.normal}`));
       lc.appendChild(el('div', 'note', snap.phase === 'ended' ? 'ホストが再戦を準備しています' : '空席に座って、ホストの開始を待ってください'));
     }
   }
@@ -955,7 +969,9 @@ function renderClocks() {
     } else ce.textContent = '1手' + c.aiMoveMs / 1000 + '秒';
   }
   const gc = $('gameClock');
+  const survival = snap.game ? !!snap.game.survival : c.mode === 'survival';
   if (c.timed && ck?.gameDeadline && snap.phase === 'playing') gc.textContent = '残り ' + fmt(ck.gameDeadline - now);
+  else if (survival) gc.textContent = 'サバイバル・最後の1チームまで';
   else gc.textContent = c.timed ? '25分で点数判定' : '持ち時間なし';
 }
 setInterval(renderClocks, 200);
