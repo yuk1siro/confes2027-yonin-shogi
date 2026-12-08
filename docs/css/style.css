@@ -321,7 +321,7 @@ input::placeholder { color: color-mix(in srgb, var(--muted) 70%, transparent); }
 .result-card .row { justify-content: center; margin-top: 1em; }
 @keyframes fade { from { opacity: 0; } }
 
-.turn-banner { min-height: 2.2em; display: flex; align-items: center; justify-content: center; font-size: .9em; color: var(--muted); text-align: center; }
+.turn-banner { max-width: calc(var(--bs) + var(--cell) * 2.6); min-height: 2.2em; display: flex; align-items: center; justify-content: center; font-size: .9em; color: var(--muted); text-align: center; }
 .turn-banner.mine { color: var(--shu); font-weight: 600; }
 
 /* 持ち駒エリア */
@@ -445,6 +445,11 @@ details.ai-panel[open] summary { margin-bottom: .6em; }
   z-index: 20; max-width: 90vw; box-shadow: 0 10px 30px -10px rgba(0, 0, 0, .4); animation: rise .2s ease-out;
 }
 @keyframes rise { from { opacity: 0; transform: translate(-50%, 6px); } }
+
+/* 横並びにできる幅では、座席などのサイドパネル(300px)が盤の右に収まるよう盤を小さくする */
+@media (min-width: 900px) {
+  :root { --bs: min(calc((100vw - 470px) / 1.29), calc(100vh - 230px), 600px); }
+}
 
 @media (max-width: 760px) {
   /* 盤 + 左右の持ち駒(1.3マス×2) + 余白 が画面幅に収まるように */

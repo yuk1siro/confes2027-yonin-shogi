@@ -3,11 +3,11 @@ import {
   Position, SEAT_NAMES, TEAM_NAMES, PIECE_NAMES, HAND_TYPES, rot, team,
   mFrom, mTo, mPromo, mDrop, isDrop, sqFile, KING,
 } from './engine.js';
-import { HostSession, GuestSession, HttpSession, savedHostRoom, clearSavedHostRoom, getClientId } from './net.js?v=11';
-import { AutoPlayer, buildRequest, callHttpAI } from './player-ai.js?v=11';
-import { NAME_COLORS, NAME_ICONS, cleanColor, cleanIcon, cleanImage, cleanAvatarId, cleanUid, CTRL_LABEL, MODE_LABEL } from './match.js?v=11';
-import { accountEnabled, currentUser, onUserChange, initAccount, signIn, signOut, bindClient, verifyClient, reportResult, loadRatings } from './account.js?v=11';
-import { INITIAL_RATING } from './rating.js?v=11';
+import { HostSession, GuestSession, HttpSession, savedHostRoom, clearSavedHostRoom, getClientId } from './net.js?v=12';
+import { AutoPlayer, buildRequest, callHttpAI } from './player-ai.js?v=12';
+import { NAME_COLORS, NAME_ICONS, cleanColor, cleanIcon, cleanImage, cleanAvatarId, cleanUid, CTRL_LABEL, MODE_LABEL } from './match.js?v=12';
+import { accountEnabled, currentUser, onUserChange, initAccount, signIn, signOut, bindClient, verifyClient, reportResult, loadRatings } from './account.js?v=12';
+import { INITIAL_RATING } from './rating.js?v=12';
 
 const $ = (id) => document.getElementById(id);
 const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };

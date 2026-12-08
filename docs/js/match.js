@@ -74,8 +74,9 @@ function seatCtrl(msg, seat) {
   let ctrl = msg.ctrl;
   if (!SEAT_CTRLS.includes(ctrl)) {
     // ctrl を送らない古いクライアント: 人間の席は本人、アルゴリズム席は engine の表示から推定
+    // （engine も無いのは LAN サーバに API でつなぐ外部プログラム = 自作AI）
     const e = String(msg.engine || '');
-    ctrl = seat < 2 || e === '手動' ? 'self' : e === '自作AI' ? 'http' : 'builtin';
+    ctrl = seat < 2 || e === '手動' ? 'self' : e === '内蔵ソルバー' ? 'builtin' : 'http';
   }
   return { ctrl, engine: ctrl === 'self' ? '' : CTRL_LABEL[ctrl] };
 }

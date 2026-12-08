@@ -55,7 +55,7 @@ export class AutoPlayer {
 
   _ensureWorker() {
     if (this.worker) return;
-    this.worker = new Worker(new URL('./ai-worker.js?v=11', import.meta.url), { type: 'module' });
+    this.worker = new Worker(new URL('./ai-worker.js?v=12', import.meta.url), { type: 'module' });
     this.worker.onmessage = (e) => this._resolve?.(e.data);
     // ワーカーが落ちたら作り直し、その手はエラー扱いにする
     this.worker.onerror = (e) => { console.warn('AI worker', e.message); this._killWorker(); this._resolve?.({ id: this.reqId, move: null, error: 'AI の内部エラー' }); };
